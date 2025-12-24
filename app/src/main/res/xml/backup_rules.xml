@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Include database files for automatic backup -->
+    <include domain="database" path="." />
+    
+    <!-- Include shared preferences (DataStore) -->
+    <include domain="sharedpref" path="." />
+    <!-- Cache is automatically excluded and cannot be backed up -->
+</full-backup-content>

@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    
+    <!-- Progress circle -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#4CAF50"
+        android:strokeWidth="3"
+        android:pathData="M54,54m-38,0a38,38 0,1,1 76,0a38,38 0,1,1 -76,0" />
+    
+    <!-- Progress arc (270 degrees) -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#66BB6A"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:pathData="M54,16 A38,38 0,1,1 16,54" />
+    
+    <!-- Dumbbell - Left weight outer -->
+    <path
+        android:fillColor="#388E3C"
+        android:pathData="M30,47 h8 q0,0 0,0 v14 q0,0 0,0 h-8 q0,0 0,0 v-14 q0,0 0,0 z" />
+    
+    <!-- Dumbbell - Left weight inner -->
+    <path
+        android:fillColor="#2E7D32"
+        android:pathData="M31,49 h6 v10 h-6 z" />
+    
+    <!-- Dumbbell - Right weight outer -->
+    <path
+        android:fillColor="#388E3C"
+        android:pathData="M70,47 h8 q0,0 0,0 v14 q0,0 0,0 h-8 q0,0 0,0 v-14 q0,0 0,0 z" />
+    
+    <!-- Dumbbell - Right weight inner -->
+    <path
+        android:fillColor="#2E7D32"
+        android:pathData="M71,49 h6 v10 h-6 z" />
+    
+    <!-- Dumbbell - Bar -->
+    <path
+        android:fillColor="#43A047"
+        android:pathData="M38,52.5 h32 v3 h-32 z" />
+    
+    <!-- Dumbbell - Center grip -->
+    <path
+        android:fillColor="#2E7D32"
+        android:pathData="M48,51.5 h12 v5 h-12 z" />
+    
+    <!-- Grip lines -->
+    <path
+        android:strokeColor="#66BB6A"
+        android:strokeWidth="0.5"
+        android:pathData="M50,51.5 L50,56.5" />
+    <path
+        android:strokeColor="#66BB6A"
+        android:strokeWidth="0.5"
+        android:pathData="M52,51.5 L52,56.5" />
+    <path
+        android:strokeColor="#66BB6A"
+        android:strokeWidth="0.5"
+        android:pathData="M54,51.5 L54,56.5" />
+    <path
+        android:strokeColor="#66BB6A"
+        android:strokeWidth="0.5"
+        android:pathData="M56,51.5 L56,56.5" />
+    <path
+        android:strokeColor="#66BB6A"
+        android:strokeWidth="0.5"
+        android:pathData="M58,51.5 L58,56.5" />
+    
+    <!-- Accent dots around circle -->
+    <path
+        android:fillColor="#81C784"
+        android:pathData="M54,12m-2,0a2,2 0,1,1 4,0a2,2 0,1,1 -4,0" />
+    <path
+        android:fillColor="#81C784"
+        android:pathData="M96,54m-2,0a2,2 0,1,1 4,0a2,2 0,1,1 -4,0" />
+    <path
+        android:fillColor="#81C784"
+        android:pathData="M54,96m-2,0a2,2 0,1,1 4,0a2,2 0,1,1 -4,0" />
+    <path
+        android:fillColor="#81C784"
+        android:pathData="M12,54m-2,0a2,2 0,1,1 4,0a2,2 0,1,1 -4,0" />
+        
+</vector>
