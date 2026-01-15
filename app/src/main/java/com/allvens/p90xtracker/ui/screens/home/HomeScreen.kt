@@ -80,7 +80,10 @@ fun HomeScreen(
 
     val plan = userPlan ?: return
 
-    val currentDayNumber = plan.currentDay
+    // Calculate today's actual day number based on plan start date
+    val todayCalendarDay = (ChronoUnit.DAYS.between(plan.startDate, LocalDate.now()) + 1).toInt()
+        .coerceIn(1, plan.planType.totalDays)
+    val currentDayNumber = todayCalendarDay
     
     var showChangePlanDialog by remember { mutableStateOf(false) }
     var selectedDay by remember { mutableStateOf(currentDayNumber) }
