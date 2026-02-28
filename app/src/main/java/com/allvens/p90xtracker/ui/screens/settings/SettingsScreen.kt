@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -34,7 +35,9 @@ import com.allvens.p90xtracker.data.database.AppDatabase
 import com.allvens.p90xtracker.data.model.DayStatus
 import com.allvens.p90xtracker.data.model.WorkoutData
 import com.allvens.p90xtracker.data.repository.WorkoutRepository
+import com.allvens.p90xtracker.notifications.WorkoutNotificationManager
 import com.allvens.p90xtracker.ui.theme.*
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Date
@@ -74,6 +77,42 @@ fun SettingsScreen(
     var showBackupResultDialog by remember { mutableStateOf<BackupResult?>(null) }
     var isCreatingBackup by remember { mutableStateOf(false) }
     
+    // Notification state
+    val notificationManager = remember { WorkoutNotificationManager(context) }
+    val notificationsEnabled by settingsManager.notificationsEnabled.collectAsState(initial = false)
+    val notificationHour by settingsManager.notificationHour.collectAsState(initial = 8)
+    val notificationMinute by settingsManager.notificationMinute.collectAsState(initial = 0)
+    val notificationDays by settingsManager.notificationDays.collectAsState(initial = List(7) { true })
+    var showTimePicker by remember { mutableStateOf(false) }
+    var testButtonText by remember { mutableStateOf("TEST") }
+    var testButtonEnabled by remember { mutableStateOf(true) }
+
+    // Notification permission handling (Android 13+)
+    var hasNotificationPermission by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else true
+        )
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        hasNotificationPermission = isGranted
+        if (isGranted) {
+            scope.launch {
+                settingsManager.setNotificationsEnabled(true)
+                notificationManager.scheduleNotification(notificationHour, notificationMinute)
+            }
+        } else {
+            // Permission denied — revert toggle
+            scope.launch { settingsManager.setNotificationsEnabled(false) }
+        }
+    }
+
     // Permission handling
     val requiredPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Manifest.permission.READ_MEDIA_VIDEO
@@ -268,7 +307,268 @@ fun SettingsScreen(
             }
             
             Spacer(modifier = Modifier.height(24.dp))
-            
+
+            // Notifications Section
+            Text(
+                text = "NOTIFICATIONS",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f),
+                letterSpacing = 1.sp
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surface
+                ),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    // Enable/disable toggle
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.Notifications,
+                            contentDescription = null,
+                            tint = SteelBlue,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Workout Reminders",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = if (notificationsEnabled) "Daily at ${
+                                    String.format("%d:%02d %s",
+                                        if (notificationHour % 12 == 0) 12 else notificationHour % 12,
+                                        notificationMinute,
+                                        if (notificationHour < 12) "AM" else "PM"
+                                    )
+                                }" else "Off",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                            )
+                        }
+                        Switch(
+                            checked = notificationsEnabled,
+                            onCheckedChange = { enabled ->
+                                if (enabled) {
+                                    // Gate on POST_NOTIFICATIONS permission for Android 13+
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        scope.launch {
+                                            settingsManager.setNotificationsEnabled(true)
+                                            notificationManager.scheduleNotification(notificationHour, notificationMinute)
+                                        }
+                                    }
+                                } else {
+                                    scope.launch {
+                                        settingsManager.setNotificationsEnabled(false)
+                                        notificationManager.cancelNotification()
+                                    }
+                                }
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = SteelBlue,
+                                checkedTrackColor = SteelBlue.copy(alpha = 0.5f)
+                            )
+                        )
+                    }
+
+                    // Time picker and test button (only when enabled)
+                    if (notificationsEnabled) {
+                        Spacer(modifier = Modifier.height(16.dp))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        // Notification time
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.Schedule,
+                                contentDescription = null,
+                                tint = SteelBlue,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Reminder Time",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = String.format("%d:%02d %s",
+                                        if (notificationHour % 12 == 0) 12 else notificationHour % 12,
+                                        notificationMinute,
+                                        if (notificationHour < 12) "AM" else "PM"
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                                )
+                            }
+                            Button(
+                                onClick = { showTimePicker = true },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = SteelBlue
+                                )
+                            ) {
+                                Text("CHANGE")
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(16.dp))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        // Day-of-week selection
+                        val dayLabels = listOf("Su", "M", "Tu", "W", "Th", "F", "Sa")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            dayLabels.forEachIndexed { index, label ->
+                                val enabled = notificationDays.getOrElse(index) { true }
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .background(
+                                            color = if (enabled) SteelBlue else MaterialTheme.colorScheme.surfaceVariant,
+                                            shape = CircleShape
+                                        )
+                                        .clickable {
+                                            val updated = notificationDays.toMutableList()
+                                            updated[index] = !updated[index]
+                                            scope.launch {
+                                                settingsManager.setNotificationDays(updated)
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (enabled) androidx.compose.ui.graphics.Color.White
+                                        else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(16.dp))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        // Test notification button
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.NotificationsActive,
+                                contentDescription = null,
+                                tint = SteelBlue,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Test Notification",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = "Send a test notification now",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        return@Button
+                                    }
+                                    notificationManager.sendTestNotification()
+                                    testButtonEnabled = false
+                                    testButtonText = "SENT!"
+                                    scope.launch {
+                                        delay(3000)
+                                        testButtonText = "TEST"
+                                        testButtonEnabled = true
+                                    }
+                                },
+                                enabled = testButtonEnabled,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = SteelBlue
+                                )
+                            ) {
+                                Text(testButtonText)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Time picker dialog
+            if (showTimePicker) {
+                val timePickerState = rememberTimePickerState(
+                    initialHour = notificationHour,
+                    initialMinute = notificationMinute,
+                    is24Hour = false
+                )
+                AlertDialog(
+                    onDismissRequest = { showTimePicker = false },
+                    title = { Text("Set Reminder Time") },
+                    text = {
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            TimePicker(state = timePickerState)
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    settingsManager.setNotificationTime(
+                                        timePickerState.hour,
+                                        timePickerState.minute
+                                    )
+                                    notificationManager.scheduleNotification(
+                                        timePickerState.hour,
+                                        timePickerState.minute
+                                    )
+                                }
+                                showTimePicker = false
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = SteelBlue)
+                        ) {
+                            Text("OK")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showTimePicker = false }) {
+                            Text("CANCEL")
+                        }
+                    }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+
             // Video Section
             Text(
                 text = "VIDEO PLAYBACK",

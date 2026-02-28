@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">P90X Tracker</string>
+    <string name="widget_description">Shows this week\'s progress, upcoming workout, and completion status</string>
 </resources>

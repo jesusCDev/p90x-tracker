@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -20,6 +21,10 @@ class SettingsManager(private val context: Context) {
         private val BACKUP_FOLDER_URI = stringPreferencesKey("backup_folder_uri")
         private val HAS_CREATED_BACKUP = booleanPreferencesKey("has_created_backup")
         private val DISMISS_BACKUP_WARNING = booleanPreferencesKey("dismiss_backup_warning")
+        private val NOTIFICATIONS_ENABLED = booleanPreferencesKey("notifications_enabled")
+        private val NOTIFICATION_HOUR = intPreferencesKey("notification_hour")
+        private val NOTIFICATION_MINUTE = intPreferencesKey("notification_minute")
+        private val NOTIFICATION_DAYS = stringPreferencesKey("notification_days")
     }
     
     val videoFolderPath: Flow<String> = context.dataStore.data.map { prefs ->
@@ -41,6 +46,25 @@ class SettingsManager(private val context: Context) {
     
     val dismissBackupWarning: Flow<Boolean> = context.dataStore.data.map { prefs ->
         prefs[DISMISS_BACKUP_WARNING] ?: false
+    }
+
+    val notificationsEnabled: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[NOTIFICATIONS_ENABLED] ?: false
+    }
+
+    val notificationHour: Flow<Int> = context.dataStore.data.map { prefs ->
+        prefs[NOTIFICATION_HOUR] ?: 8
+    }
+
+    val notificationMinute: Flow<Int> = context.dataStore.data.map { prefs ->
+        prefs[NOTIFICATION_MINUTE] ?: 0
+    }
+
+    // CSV format: "1,1,1,1,1,1,1" = all days enabled (index 0=Sunday, 6=Saturday), "-1" = disabled
+    val notificationDays: Flow<List<Boolean>> = context.dataStore.data.map { prefs ->
+        val csv = prefs[NOTIFICATION_DAYS] ?: "1,1,1,1,1,1,1"
+        if (csv == "-1") List(7) { false }
+        else csv.split(",").map { it.trim() == "1" }
     }
     
     suspend fun setVideoFolderPath(path: String) {
@@ -79,5 +103,33 @@ class SettingsManager(private val context: Context) {
         context.dataStore.edit { prefs ->
             prefs[DISMISS_BACKUP_WARNING] = dismiss
         }
+    }
+
+    suspend fun setNotificationsEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[NOTIFICATIONS_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setNotificationTime(hour: Int, minute: Int) {
+        context.dataStore.edit { prefs ->
+            prefs[NOTIFICATION_HOUR] = hour
+            prefs[NOTIFICATION_MINUTE] = minute
+        }
+    }
+
+    suspend fun setNotificationDays(days: List<Boolean>) {
+        val csv = if (days.none { it }) "-1"
+        else days.joinToString(",") { if (it) "1" else "0" }
+
+        context.dataStore.edit { prefs ->
+            prefs[NOTIFICATION_DAYS] = csv
+        }
+
+        // Mirror to SharedPreferences so the BroadcastReceiver can read synchronously
+        context.getSharedPreferences("notification_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putString("notification_days", csv)
+            .apply()
     }
 }

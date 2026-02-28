@@ -36,6 +36,7 @@ import com.allvens.p90xtracker.data.model.*
 import com.allvens.p90xtracker.data.model.WorkoutData
 import com.allvens.p90xtracker.data.repository.WorkoutRepository
 import com.allvens.p90xtracker.ui.theme.*
+import com.allvens.p90xtracker.widget.WidgetUpdater
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -260,6 +261,7 @@ fun HomeScreen(
                                 {
                                     scope.launch {
                                         repository.resetDayStatus(selectedDay, plan.planType)
+                                        WidgetUpdater.requestUpdate(context)
                                     }
                                 }
                             } else null
@@ -385,6 +387,7 @@ fun HomeScreen(
                                 if (selectedDay == currentDayNumber) {
                                     repository.updateCurrentDay(selectedDay + 1)
                                 }
+                                WidgetUpdater.requestUpdate(context)
                             }
                         }
                         playVideo(primaryVideoFile)
@@ -417,6 +420,7 @@ fun HomeScreen(
                                 if (selectedDay == currentDayNumber) {
                                     repository.updateCurrentDay(selectedDay + 1)
                                 }
+                                WidgetUpdater.requestUpdate(context)
                             }
                         }
                         playVideo(secondaryVideoFile)
@@ -427,20 +431,20 @@ fun HomeScreen(
                             when (status) {
                                 DayStatus.COMPLETED -> {
                                     repository.markDayComplete(selectedDay, plan.planType)
-                                    
+
                                     // Wait for update
                                     kotlinx.coroutines.delay(100)
-                                    
+
                                     // Auto-fill gaps between completed workouts as SKIP
                                     val completedDays = allProgress
                                         .filter { it.status == DayStatus.COMPLETED || it.dayNumber == selectedDay }
                                         .sortedBy { it.dayNumber }
-                                    
+
                                     // For each gap between completed workouts, mark as SKIP
                                     for (i in 0 until completedDays.size - 1) {
                                         val startDay = completedDays[i].dayNumber
                                         val endDay = completedDays[i + 1].dayNumber
-                                        
+
                                         for (day in (startDay + 1) until endDay) {
                                             val progress = allProgress.find { it.dayNumber == day }
                                             if (progress?.status == DayStatus.PENDING) {
@@ -448,7 +452,7 @@ fun HomeScreen(
                                             }
                                         }
                                     }
-                                    
+
                                     // Auto-advance to next day
                                     repository.updateCurrentDay(selectedDay + 1)
                                 }
@@ -459,15 +463,15 @@ fun HomeScreen(
                                 }
                                 DayStatus.PENDING -> {
                                     repository.resetDayStatus(selectedDay, plan.planType)
-                                    
+
                                     // Wait for update
                                     kotlinx.coroutines.delay(100)
-                                    
+
                                     // Un-skip days BEFORE this reset day back to the previous completed workout
                                     val prevCompletedDay = allProgress
                                         .filter { it.status == DayStatus.COMPLETED && it.dayNumber < selectedDay }
                                         .maxByOrNull { it.dayNumber }
-                                    
+
                                     if (prevCompletedDay != null) {
                                         // Reset all SKIP days between prevCompleted and selectedDay
                                         for (day in (prevCompletedDay.dayNumber + 1) until selectedDay) {
@@ -479,6 +483,7 @@ fun HomeScreen(
                                     }
                                 }
                             }
+                            WidgetUpdater.requestUpdate(context)
                         }
                     }
                 )
@@ -541,6 +546,7 @@ fun HomeScreen(
                     onClick = {
                         scope.launch {
                             repository.swapWorkouts(currentDayNumber, futureDay, plan.planType)
+                            WidgetUpdater.requestUpdate(context)
                         }
                         swapConfirmDay = null
                     },

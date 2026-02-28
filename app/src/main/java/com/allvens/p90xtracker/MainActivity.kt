@@ -24,6 +24,7 @@ import com.allvens.p90xtracker.data.database.AppDatabase
 import com.allvens.p90xtracker.data.repository.WorkoutRepository
 import com.allvens.p90xtracker.navigation.AppNavigation
 import com.allvens.p90xtracker.ui.theme.P90XTrackerTheme
+import com.allvens.p90xtracker.widget.WidgetUpdater
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -55,9 +56,10 @@ class MainActivity : ComponentActivity() {
                 var showRestorePrompt by remember { mutableStateOf(false) }
                 var availableBackups by remember { mutableStateOf<List<BackupManager.BackupFile>>(emptyList()) }
 
-                // Check if user has an active plan and if backups are available
+                // Refresh widget + check if user has an active plan
                 LaunchedEffect(Unit) {
                     scope.launch {
+                        WidgetUpdater.requestUpdate(applicationContext)
                         val plan = repository.getActivePlanOnce()
                         hasActivePlan = plan != null
                         
