@@ -5,16 +5,18 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
-import androidx.datastore.preferences.core.booleanPreferencesKey
-import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.room.withTransaction
 import com.allvens.p90xtracker.data.database.AppDatabase
 import com.allvens.p90xtracker.data.model.DayProgress
 import com.allvens.p90xtracker.data.model.UserPlan
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
+import com.google.gson.JsonDeserializer
+import com.google.gson.JsonPrimitive
+import com.google.gson.JsonSerializer
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
-import java.io.InputStream
-import java.io.OutputStream
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -31,7 +33,33 @@ class BackupManager(
     
     private val gson: Gson = GsonBuilder()
         .setPrettyPrinting()
+        // Without this Gson reflects into java.time.LocalDate's private fields and needs
+        // Unsafe to read them back. Serialise the ISO string Room already uses instead.
+        .registerTypeAdapter(
+            LocalDate::class.java,
+            JsonSerializer<LocalDate> { src, _, _ -> JsonPrimitive(src.toString()) }
+        )
+        .registerTypeAdapter(
+            LocalDate::class.java,
+            JsonDeserializer { json, _, _ ->
+                if (json.isJsonObject) {
+                    // Backups written before this adapter existed: {"year":..,"month":..,"day":..}
+                    val o = json.asJsonObject
+                    LocalDate.of(
+                        o.get("year").asInt,
+                        o.get("month").asInt,
+                        o.get("day").asInt
+                    )
+                } else {
+                    LocalDate.parse(json.asString)
+                }
+            }
+        )
         .create()
+
+    private companion object {
+        const val BACKUP_VERSION = 1
+    }
     
     data class BackupData(
         val version: Int,
@@ -56,7 +84,7 @@ class BackupManager(
      * Create a backup automatically in Documents/P90XTracker folder
      * Also cleans up backups older than 2 weeks
      */
-    suspend fun createBackupAutomatically(): Uri? {
+    suspend fun createBackupAutomatically(): Uri? = withContext(Dispatchers.IO) {
         try {
             // Clean up old backups first
             cleanupOldBackups()
@@ -73,17 +101,17 @@ class BackupManager(
                 settingsManager.setHasCreatedBackup(true)
             }
             
-            return uri
+            uri
         } catch (e: Exception) {
             e.printStackTrace()
+            null
         }
-        return null
     }
-    
+
     /**
      * Create a backup and save to the given folder URI (for user-selected folders)
      */
-    suspend fun createBackup(folderUri: Uri): Uri? {
+    suspend fun createBackup(folderUri: Uri): Uri? = withContext(Dispatchers.IO) {
         try {
             val backupData = collectBackupData()
             val json = gson.toJson(backupData)
@@ -111,12 +139,12 @@ class BackupManager(
                 }
                 // Mark that a backup has been created
                 settingsManager.setHasCreatedBackup(true)
-                return newFileUri
+                return@withContext newFileUri
             }
         } catch (e: Exception) {
             e.printStackTrace()
         }
-        return null
+        null
     }
     
     private suspend fun createBackupUsingMediaStore(): Uri? {
@@ -189,20 +217,21 @@ class BackupManager(
     /**
      * Import backup from a file URI
      */
-    suspend fun importBackup(fileUri: Uri): Boolean {
+    suspend fun importBackup(fileUri: Uri): Boolean = withContext(Dispatchers.IO) {
         try {
             val json = context.contentResolver.openInputStream(fileUri)?.use { input ->
                 input.bufferedReader().readText()
-            } ?: return false
-            
+            } ?: return@withContext false
+
             val backupData = gson.fromJson(json, BackupData::class.java)
-            
-            // Restore data
+                ?: return@withContext false
+            if (backupData.version > BACKUP_VERSION) return@withContext false
+
             restoreBackupData(backupData)
-            return true
+            true
         } catch (e: Exception) {
             e.printStackTrace()
-            return false
+            false
         }
     }
     
@@ -273,7 +302,7 @@ class BackupManager(
     /**
      * List all backup files in the given folder URI
      */
-    fun listBackups(folderUri: Uri): List<BackupFile> {
+    suspend fun listBackups(folderUri: Uri): List<BackupFile> = withContext(Dispatchers.IO) {
         val backups = mutableListOf<BackupFile>()
         
         try {
@@ -309,7 +338,7 @@ class BackupManager(
         }
         
         // Sort by last modified, newest first
-        return backups.sortedByDescending { it.lastModified }
+        backups.sortedByDescending { it.lastModified }
     }
     
     /**
@@ -327,7 +356,7 @@ class BackupManager(
         val isDarkMode = settingsManager.isDarkMode.first()
         
         return BackupData(
-            version = 1,
+            version = BACKUP_VERSION,
             timestamp = Instant.now().toString(),
             userPlan = userPlan,
             dayProgress = dayProgress,
@@ -342,19 +371,19 @@ class BackupManager(
      * Restore data from backup
      */
     private suspend fun restoreBackupData(backupData: BackupData) {
-        // Clear existing data
-        database.clearAllTables()
-        
-        // Restore user plan
-        backupData.userPlan?.let { plan ->
-            database.userPlanDao().insertPlan(plan)
+        // One transaction: a failure part-way through must not leave an empty database.
+        database.withTransaction {
+            database.userPlanDao().deleteAllPlans()
+            database.dayProgressDao().deleteAll()
+
+            backupData.userPlan?.let { plan ->
+                database.userPlanDao().insertPlan(plan)
+            }
+            if (backupData.dayProgress.isNotEmpty()) {
+                database.dayProgressDao().insertAll(backupData.dayProgress)
+            }
         }
-        
-        // Restore progress
-        if (backupData.dayProgress.isNotEmpty()) {
-            database.dayProgressDao().insertAll(backupData.dayProgress)
-        }
-        
+
         // Restore settings
         settingsManager.setVideoFolderPath(backupData.settings.videoFolderPath)
         settingsManager.setDarkMode(backupData.settings.isDarkMode)

@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.sp
 import com.allvens.p90xtracker.data.model.*
 import com.allvens.p90xtracker.data.repository.WorkoutRepository
 import com.allvens.p90xtracker.ui.theme.*
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.YearMonth
@@ -39,19 +40,24 @@ fun CalendarViewScreen(
 ) {
     val scope = rememberCoroutineScope()
     val userPlan by repository.getActivePlan().collectAsState(initial = null)
-    val allProgress by userPlan?.let { plan ->
-        repository.getAllProgress(plan.planType).collectAsState(initial = emptyList())
-    } ?: remember { mutableStateOf(emptyList()) }
-    
+    // Not inside a `userPlan?.let { }` - alternating collectAsState / remember at the same slot
+    // corrupts the composition when userPlan flips null -> non-null.
+    val collectedProgress by remember(userPlan?.planType) {
+        userPlan?.planType?.let(repository::getAllProgress) ?: flowOf(emptyList())
+    }.collectAsState(initial = emptyList())
+
     val plan = userPlan ?: return
-    
+
+    // collectAsState holds the previous flow's last value until the new one emits.
+    val allProgress = collectedProgress.filter { it.planType == plan.planType }
+
     val schedule = remember(plan.planType) { repository.getSchedule(plan.planType) }
-    val currentDayNumber = plan.currentDay
+    // Was plan.currentDay, which only moves when a workout is completed, so this header
+    // disagreed with the Home screen's calendar-derived day.
+    val currentDayNumber = plan.dayNumberOn()
     val totalDays = plan.planType.totalDays
-    val currentWeek = ((currentDayNumber - 1) / 7) + 1
+    val currentWeek = weekNumberFor(currentDayNumber)
     val completedDays = allProgress.count { it.status == DayStatus.COMPLETED }
-    
-    var selectedDayForSwap by remember { mutableStateOf<Int?>(null) }
     
     var selectedTab by remember { mutableStateOf(0) } // 0 = Journey, 1 = Coming Up
     var selectedWorkoutSeq by remember { mutableStateOf<Int?>(null) }
@@ -63,7 +69,7 @@ fun CalendarViewScreen(
                 title = {
                     Column {
                         Text(
-                            text = "90-Day Journey",
+                            text = "Your Journey",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -116,7 +122,7 @@ fun CalendarViewScreen(
                 .padding(padding)
         ) {
             if (selectedTab == 0) {
-                // Journey Calendar (90-day compact grid with phases)
+                // Journey Calendar (compact grid with phases)
                 JourneyCalendarGrid(
                     totalDays = totalDays,
                     currentDay = currentDayNumber,
@@ -127,12 +133,8 @@ fun CalendarViewScreen(
             } else {
                 // Coming Up workouts section - show next workouts by sequence
                 UpcomingWorkoutsSection(
-                    currentDay = currentDayNumber,
                     schedule = schedule,
-                    allProgress = allProgress,
-                    planType = plan.planType,
-                    repository = repository,
-                    onSwapRequest = { futureDay -> selectedDayForSwap = futureDay }
+                    allProgress = allProgress
                 )
             }
         }
@@ -197,456 +199,6 @@ fun CalendarViewScreen(
             }
         }
         
-        // Swap confirmation dialog
-        selectedDayForSwap?.let { futureDay ->
-            val todayProgressSwap = allProgress.find { it.dayNumber == currentDayNumber }
-            val futureProgressSwap = allProgress.find { it.dayNumber == futureDay }
-            val todayName = todayProgressSwap?.let { WorkoutData.allWorkouts[it.originalWorkoutId]?.name }
-                ?: schedule.getOrNull(currentDayNumber - 1)?.workout?.name ?: "Today"
-            val futureName = futureProgressSwap?.let { WorkoutData.allWorkouts[it.originalWorkoutId]?.name }
-                ?: schedule.getOrNull(futureDay - 1)?.workout?.name ?: "Day $futureDay"
-            
-            AlertDialog(
-                onDismissRequest = { selectedDayForSwap = null },
-                title = { Text("Swap Workouts?") },
-                text = {
-                    Column {
-                        Text("Swap these workouts:")
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Day $currentDayNumber", style = MaterialTheme.typography.labelSmall, color = Crimson)
-                                Text(todayName, fontWeight = FontWeight.Bold)
-                            }
-                            Icon(
-                                Icons.Default.SwapHoriz,
-                                contentDescription = null,
-                                tint = SteelBlue,
-                                modifier = Modifier.padding(horizontal = 8.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
-                                Text("Day $futureDay", style = MaterialTheme.typography.labelSmall, color = SteelBlue)
-                                Text(futureName, fontWeight = FontWeight.Bold, textAlign = TextAlign.End)
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            scope.launch {
-                                repository.swapWorkouts(currentDayNumber, futureDay, plan.planType)
-                            }
-                            selectedDayForSwap = null
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = SteelBlue)
-                    ) {
-                        Text("SWAP")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { selectedDayForSwap = null }) {
-                        Text("CANCEL")
-                    }
-                }
-            )
-        }
-    }
-}
-
-@Composable
-private fun MonthNavigationBar(
-    currentMonth: YearMonth,
-    onPreviousMonth: () -> Unit,
-    onNextMonth: () -> Unit,
-    onToday: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        IconButton(onClick = onPreviousMonth) {
-            Icon(Icons.Default.ChevronLeft, "Previous month", tint = SteelBlue)
-        }
-        
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = currentMonth.format(DateTimeFormatter.ofPattern("MMMM yyyy")),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold
-            )
-            TextButton(onClick = onToday) {
-                Text("Today", style = MaterialTheme.typography.labelSmall)
-            }
-        }
-        
-        IconButton(onClick = onNextMonth) {
-            Icon(Icons.Default.ChevronRight, "Next month", tint = SteelBlue)
-        }
-    }
-}
-
-@Composable
-private fun MonthCalendarGrid(
-    currentMonth: YearMonth,
-    planStartDate: LocalDate,
-    currentDay: Int,
-    allProgress: List<DayProgress>,
-    schedule: List<ScheduledWorkout>,
-    selectedDate: LocalDate?,
-    onDateClick: (LocalDate) -> Unit
-) {
-    val firstDayOfMonth = currentMonth.atDay(1)
-    val lastDayOfMonth = currentMonth.atEndOfMonth()
-    val firstDayOfWeek = firstDayOfMonth.dayOfWeek.value % 7 // 0 = Sunday
-    
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp)
-    ) {
-        // Day of week headers
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat").forEach { day ->
-                Text(
-                    text = day,
-                    modifier = Modifier.weight(1f),
-                    textAlign = TextAlign.Center,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                )
-            }
-        }
-        
-        Spacer(modifier = Modifier.height(8.dp))
-        
-        // Calendar grid
-        var currentDate = firstDayOfMonth.minusDays(firstDayOfWeek.toLong())
-        val weeks = mutableListOf<List<LocalDate>>()
-        
-        while (currentDate <= lastDayOfMonth || currentDate.dayOfWeek.value % 7 != 0) {
-            val week = mutableListOf<LocalDate>()
-            repeat(7) {
-                week.add(currentDate)
-                currentDate = currentDate.plusDays(1)
-            }
-            weeks.add(week)
-        }
-        
-        weeks.forEach { week ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 2.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                week.forEach { date ->
-                    CalendarDateCell(
-                        date = date,
-                        isCurrentMonth = date.month == currentMonth.month,
-                        planStartDate = planStartDate,
-                        currentDay = currentDay,
-                        allProgress = allProgress,
-                        schedule = schedule,
-                        isSelected = date == selectedDate,
-                        isToday = date == LocalDate.now(),
-                        onClick = { onDateClick(date) }
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RowScope.CalendarDateCell(
-    date: LocalDate,
-    isCurrentMonth: Boolean,
-    planStartDate: LocalDate,
-    currentDay: Int,
-    allProgress: List<DayProgress>,
-    schedule: List<ScheduledWorkout>,
-    isSelected: Boolean,
-    isToday: Boolean,
-    onClick: () -> Unit
-) {
-    // Calculate day number in plan
-    val daysSinceStart = ChronoUnit.DAYS.between(planStartDate, date).toInt() + 1
-    val dayNumber = if (daysSinceStart in 1..90) daysSinceStart else null
-    
-    // Get progress for this day
-    val progress = dayNumber?.let { allProgress.find { it.dayNumber == dayNumber } }
-    val status = progress?.status
-    
-    // Determine colors
-    val backgroundColor = when {
-        !isCurrentMonth -> Color.Transparent
-        status == DayStatus.COMPLETED -> CompletedGreen.copy(alpha = 0.3f)
-        status == DayStatus.SKIPPED -> SkippedYellow.copy(alpha = 0.3f)
-        status == DayStatus.REST_DAY -> RestBlue.copy(alpha = 0.3f)
-        dayNumber == currentDay -> Crimson.copy(alpha = 0.1f)
-        else -> MaterialTheme.colorScheme.surface
-    }
-    
-    val borderColor = when {
-        isSelected -> SteelBlue
-        isToday -> Crimson
-        dayNumber == currentDay -> Crimson.copy(alpha = 0.5f)
-        else -> Color.Transparent
-    }
-    
-    val borderWidth = if (isSelected) 2.dp else if (isToday || dayNumber == currentDay) 1.dp else 0.dp
-    
-    Box(
-        modifier = Modifier
-            .weight(1f)
-            .aspectRatio(1f)
-            .padding(2.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(backgroundColor)
-            .border(borderWidth, borderColor, RoundedCornerShape(8.dp))
-            .clickable(enabled = isCurrentMonth) { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            Text(
-                text = date.dayOfMonth.toString(),
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal,
-                color = if (isCurrentMonth) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.3f)
-                }
-            )
-            
-            // Show day number badge if it's a workout day
-            if (dayNumber != null && isCurrentMonth) {
-                Text(
-                    text = "D$dayNumber",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontSize = 8.sp,
-                    color = when {
-                        status == DayStatus.COMPLETED -> CompletedGreen
-                        dayNumber == currentDay -> Crimson
-                        else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
-                    },
-                    fontWeight = if (dayNumber == currentDay) FontWeight.Bold else FontWeight.Normal
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SelectedDateDetails(
-    date: LocalDate,
-    planStartDate: LocalDate,
-    currentDay: Int,
-    planType: PlanType,
-    allProgress: List<DayProgress>,
-    schedule: List<ScheduledWorkout>,
-    onMarkAsRest: (Int) -> Unit,
-    onMarkAsComplete: (Int) -> Unit,
-    onMarkAsSkipped: (Int) -> Unit,
-    onReset: (Int) -> Unit,
-    onClose: () -> Unit
-) {
-    val daysSinceStart = ChronoUnit.DAYS.between(planStartDate, date).toInt() + 1
-    val dayNumber = if (daysSinceStart in 1..90) daysSinceStart else null
-    
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = date.format(DateTimeFormatter.ofPattern("EEEE, MMM d")),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    if (dayNumber != null) {
-                        Text(
-                            text = "Day $dayNumber of 90",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                        )
-                    }
-                }
-                IconButton(onClick = onClose) {
-                    Icon(Icons.Default.Close, "Close")
-                }
-            }
-            
-            Spacer(modifier = Modifier.height(12.dp))
-            
-            if (dayNumber != null) {
-                val scheduled = schedule.getOrNull(dayNumber - 1)
-                val progress = allProgress.find { it.dayNumber == dayNumber }
-                
-                if (scheduled != null) {
-                    // Workout info
-                    Text(
-                        text = scheduled.workout.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = getCategoryColor(scheduled.workout.category)
-                    )
-                    Text(
-                        text = "${scheduled.workout.duration} min • ${scheduled.workout.category.name}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                    )
-                    
-                    if (scheduled.secondaryWorkout != null) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "+ ${scheduled.secondaryWorkout.name}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = CardioColor
-                        )
-                    }
-                    
-                    Spacer(modifier = Modifier.height(16.dp))
-                    
-                    // Status buttons
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        StatusButton(
-                            text = "Complete",
-                            icon = Icons.Default.Check,
-                            color = CompletedGreen,
-                            isSelected = progress?.status == DayStatus.COMPLETED,
-                            modifier = Modifier.weight(1f),
-                            onClick = { onMarkAsComplete(dayNumber) }
-                        )
-                        StatusButton(
-                            text = "Rest",
-                            icon = Icons.Default.Hotel,
-                            color = RestBlue,
-                            isSelected = progress?.status == DayStatus.REST_DAY,
-                            modifier = Modifier.weight(1f),
-                            onClick = { onMarkAsRest(dayNumber) }
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        StatusButton(
-                            text = "Skip",
-                            icon = Icons.Default.SkipNext,
-                            color = SkippedYellow,
-                            isSelected = progress?.status == DayStatus.SKIPPED,
-                            modifier = Modifier.weight(1f),
-                            onClick = { onMarkAsSkipped(dayNumber) }
-                        )
-                        StatusButton(
-                            text = "Reset",
-                            icon = Icons.Default.Refresh,
-                            color = PendingGray,
-                            isSelected = progress?.status == DayStatus.PENDING,
-                            modifier = Modifier.weight(1f),
-                            onClick = { onReset(dayNumber) }
-                        )
-                    }
-                    
-                    // Show completion date if completed
-                    progress?.completedDate?.let { completedDate ->
-                        if (progress.status == DayStatus.COMPLETED) {
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(
-                                        CompletedGreen.copy(alpha = 0.15f),
-                                        RoundedCornerShape(8.dp)
-                                    )
-                                    .padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    Icons.Default.CheckCircle,
-                                    null,
-                                    tint = CompletedGreen,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Completed on ${completedDate.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = CompletedGreen,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                        }
-                    }
-                }
-            } else {
-                Text(
-                    text = if (date < planStartDate) {
-                        "Before plan start date"
-                    } else {
-                        "After plan end date"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatusButton(
-    text: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    color: Color,
-    isSelected: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    Button(
-        onClick = onClick,
-        modifier = modifier.height(48.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = if (isSelected) color else color.copy(alpha = 0.2f),
-            contentColor = if (isSelected) PureWhite else color
-        )
-    ) {
-        Icon(
-            icon,
-            null,
-            modifier = Modifier.size(18.dp)
-        )
-        Spacer(modifier = Modifier.width(4.dp))
-        Text(text, style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -907,12 +459,8 @@ private fun LegendItem(color: Color, label: String) {
 
 @Composable
 private fun UpcomingWorkoutsSection(
-    currentDay: Int,
     schedule: List<ScheduledWorkout>,
-    allProgress: List<DayProgress>,
-    planType: PlanType,
-    repository: WorkoutRepository,
-    onSwapRequest: (Int) -> Unit
+    allProgress: List<DayProgress>
 ) {
     val scope = rememberCoroutineScope()
     
@@ -921,7 +469,7 @@ private fun UpcomingWorkoutsSection(
     val nextWorkoutSeq = maxCompletedSeq + 1
     
     // Show next 7 workouts in the program sequence
-    val upcomingWorkouts = (nextWorkoutSeq until (nextWorkoutSeq + 7).coerceAtMost(91))
+    val upcomingWorkouts = (nextWorkoutSeq until (nextWorkoutSeq + 7).coerceAtMost(schedule.size + 1))
         .mapNotNull { seqNum ->
             schedule.getOrNull(seqNum - 1)?.let { scheduled ->
                 seqNum to scheduled
@@ -957,18 +505,7 @@ private fun UpcomingWorkoutsSection(
         upcomingWorkouts.forEach { (seqNum, scheduled) ->
             UpcomingWorkoutSequenceCard(
                 workoutSequenceNumber = seqNum,
-                scheduledWorkout = scheduled,
-                onMarkComplete = {
-                    scope.launch {
-                        // Mark the next pending day as complete with this sequence
-                        val nextPendingDay = allProgress
-                            .filter { it.status == DayStatus.PENDING }
-                            .minByOrNull { it.dayNumber }
-                        nextPendingDay?.let { dayProg ->
-                            repository.markDayComplete(dayProg.dayNumber, planType)
-                        }
-                    }
-                }
+                scheduledWorkout = scheduled
             )
             Spacer(modifier = Modifier.height(8.dp))
         }
@@ -978,8 +515,7 @@ private fun UpcomingWorkoutsSection(
 @Composable
 private fun UpcomingWorkoutSequenceCard(
     workoutSequenceNumber: Int,
-    scheduledWorkout: ScheduledWorkout,
-    onMarkComplete: () -> Unit
+    scheduledWorkout: ScheduledWorkout
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),

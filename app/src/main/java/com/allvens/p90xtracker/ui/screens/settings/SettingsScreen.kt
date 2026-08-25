@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -29,16 +30,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.allvens.p90xtracker.data.BackupManager
 import com.allvens.p90xtracker.data.SettingsManager
 import com.allvens.p90xtracker.data.database.AppDatabase
 import com.allvens.p90xtracker.data.model.DayStatus
+import com.allvens.p90xtracker.data.model.PlanSchedules
+import com.allvens.p90xtracker.data.model.PlanType
 import com.allvens.p90xtracker.data.model.WorkoutData
 import com.allvens.p90xtracker.data.repository.WorkoutRepository
 import com.allvens.p90xtracker.notifications.WorkoutNotificationManager
 import com.allvens.p90xtracker.ui.theme.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Date
 
@@ -62,9 +71,13 @@ fun SettingsScreen(
     val isCurrentlyDark = darkModePref ?: systemDarkTheme
     
     val userPlan by repository.getActivePlan().collectAsState(initial = null)
-    val allProgress by userPlan?.let { plan ->
-        repository.getAllProgress(plan.planType).collectAsState(initial = emptyList())
-    } ?: remember { mutableStateOf(emptyList()) }
+    // Not inside a `userPlan?.let { }` - alternating collectAsState / remember at the same slot
+    // corrupts the composition when userPlan flips null -> non-null.
+    val collectedProgress by remember(userPlan?.planType) {
+        userPlan?.planType?.let(repository::getAllProgress) ?: flowOf(emptyList())
+    }.collectAsState(initial = emptyList())
+    // collectAsState holds the previous flow's last value until the new one emits.
+    val allProgress = collectedProgress.filter { it.planType == userPlan?.planType }
     
     var showResetDialog by remember { mutableStateOf(false) }
     var showVideoScanResult by remember { mutableStateOf<VideoScanResult?>(null) }
@@ -86,6 +99,20 @@ fun SettingsScreen(
     var showTimePicker by remember { mutableStateOf(false) }
     var testButtonText by remember { mutableStateOf("TEST") }
     var testButtonEnabled by remember { mutableStateOf(true) }
+
+    // Android 12+ does not grant SCHEDULE_EXACT_ALARM by default. Without it reminders drift,
+    // so say so instead of letting them arrive at an unpredictable time.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var canScheduleExact by remember { mutableStateOf(notificationManager.canScheduleExactAlarms()) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                canScheduleExact = notificationManager.canScheduleExactAlarms()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // Notification permission handling (Android 13+)
     var hasNotificationPermission by remember {
@@ -383,6 +410,41 @@ fun SettingsScreen(
                         )
                     }
 
+                    if (notificationsEnabled && !canScheduleExact) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Crimson.copy(alpha = 0.12f), RoundedCornerShape(8.dp))
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = Crimson,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Reminders may arrive late. Allow \"Alarms & reminders\" for on-time delivery.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Crimson,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = {
+                                    notificationManager.exactAlarmSettingsIntent()?.let {
+                                        context.startActivity(it)
+                                    }
+                                },
+                                colors = ButtonDefaults.textButtonColors(contentColor = Crimson)
+                            ) {
+                                Text("ALLOW")
+                            }
+                        }
+                    }
+
                     // Time picker and test button (only when enabled)
                     if (notificationsEnabled) {
                         Spacer(modifier = Modifier.height(16.dp))
@@ -641,13 +703,14 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Button(
                                 onClick = {
-                                    // Scan for videos and show results
-                                    val scanResult = scanVideoFolder(tempPath, userPlan?.planType)
-                                    showVideoScanResult = scanResult
-                                    scope.launch {
-                                        settingsManager.setVideoFolderPath(tempPath)
-                                    }
+                                    val pathToSave = tempPath
                                     editingPath = false
+                                    scope.launch {
+                                        settingsManager.setVideoFolderPath(pathToSave)
+                                        showVideoScanResult = withContext(Dispatchers.IO) {
+                                            scanVideoFolder(pathToSave, userPlan?.planType)
+                                        }
+                                    }
                                 },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = SteelBlue
@@ -717,9 +780,15 @@ fun SettingsScreen(
                         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                         Spacer(modifier = Modifier.height(12.dp))
                         
-                        // Scan results (computed when path changes)
-                        val currentScanResult = remember(videoPath, userPlan?.planType) {
-                            scanVideoFolder(videoPath, userPlan?.planType)
+                        // Directory scan is disk I/O - keep it off the composition thread.
+                        val currentScanResult by produceState(
+                            VideoScanResult(true, emptyList(), emptyList()),
+                            videoPath,
+                            userPlan?.planType
+                        ) {
+                            value = withContext(Dispatchers.IO) {
+                                scanVideoFolder(videoPath, userPlan?.planType)
+                            }
                         }
                         
                         var showLinkedVideos by remember { mutableStateOf(false) }
@@ -1256,7 +1325,7 @@ fun SettingsScreen(
                         
                         if (result.foundVideos.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(12.dp))
-                            Text("✓ Found:", color = CompletedGreen, fontWeight = FontWeight.Medium)
+                            Text("Found:", color = CompletedGreen, fontWeight = FontWeight.Medium)
                             result.foundVideos.take(5).forEach { name ->
                                 Text(
                                     "  • $name",
@@ -1275,7 +1344,7 @@ fun SettingsScreen(
                         
                         if (result.missingVideos.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(12.dp))
-                            Text("✗ Missing:", color = Crimson, fontWeight = FontWeight.Medium)
+                            Text("Missing:", color = Crimson, fontWeight = FontWeight.Medium)
                             result.missingVideos.take(5).forEach { name ->
                                 Text(
                                     "  • $name",
@@ -1304,10 +1373,8 @@ fun SettingsScreen(
     
     // Restore backup dialog
     if (showRestoreDialog) {
-        val backupFiles = remember(backupFolderUri) {
-            backupFolderUri?.let { uri ->
-                backupManager.listBackups(Uri.parse(uri))
-            } ?: emptyList()
+        val backupFiles by produceState(emptyList<BackupManager.BackupFile>(), backupFolderUri) {
+            value = backupFolderUri?.let { backupManager.listBackups(Uri.parse(it)) } ?: emptyList()
         }
         
         AlertDialog(
@@ -1355,7 +1422,7 @@ fun SettingsScreen(
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column {
                                     Text(
-                                        text = "📂 Select Backup Folder",
+                                        text = "Select Backup Folder",
                                         style = MaterialTheme.typography.bodyLarge,
                                         fontWeight = FontWeight.Medium,
                                         color = SteelBlue
@@ -1386,7 +1453,7 @@ fun SettingsScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    Icons.Default.InsertDriveFile,
+                                    Icons.AutoMirrored.Filled.InsertDriveFile,
                                     contentDescription = null,
                                     tint = SteelBlue,
                                     modifier = Modifier.size(24.dp)
@@ -1394,7 +1461,7 @@ fun SettingsScreen(
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column {
                                     Text(
-                                        text = "📄 Select Backup File",
+                                        text = "Select Backup File",
                                         style = MaterialTheme.typography.bodyLarge,
                                         fontWeight = FontWeight.Medium,
                                         color = SteelBlue
@@ -1535,10 +1602,8 @@ data class VideoScanResult(
 )
 
 // Scan video folder for expected workout videos
-private fun scanVideoFolder(
-    basePath: String,
-    planType: com.allvens.p90xtracker.data.model.PlanType?
-): VideoScanResult {
+/** Blocking - callers must be on Dispatchers.IO. */
+private fun scanVideoFolder(basePath: String, planType: PlanType?): VideoScanResult {
     val folder = File(basePath)
     if (!folder.exists() || !folder.isDirectory) {
         return VideoScanResult(folderExists = false, emptyList(), emptyList())
@@ -1583,41 +1648,20 @@ private fun scanVideoFolder(
     )
 }
 
-// Get workout names based on the user's selected plan
-private fun getWorkoutNamesForPlan(planType: com.allvens.p90xtracker.data.model.PlanType?): List<String> {
-    // If no plan selected, check all workouts
-    if (planType == null) {
-        return WorkoutData.allWorkouts.values
-            .filter { it.name != "Rest Day" }
-            .map { it.name }
-            .distinct()
+/**
+ * Workout names the selected plan actually schedules. Derived from the schedule rather than a
+ * hand-maintained list, which had already drifted from WorkoutData.
+ */
+private fun getWorkoutNamesForPlan(planType: PlanType?): List<String> {
+    val workouts = if (planType == null) {
+        WorkoutData.allWorkouts.values.toList()
+    } else {
+        PlanSchedules.getSchedule(planType)
+            .flatMap { listOfNotNull(it.workout, it.secondaryWorkout) }
     }
-    
-    // P90X workouts
-    val p90xWorkouts = listOf(
-        "Chest & Back", "Plyometrics", "Shoulders & Arms", "Yoga X",
-        "Legs & Back", "Kenpo X", "X Stretch", "Core Synergistics",
-        "Chest, Shoulders & Triceps", "Back & Biceps", "Cardio X", "Ab Ripper X"
-    )
-    
-    // P90X3 workouts
-    val p90x3Workouts = listOf(
-        "Total Synergistics", "Agility X", "X3 Yoga", "The Challenge", "CVX",
-        "The Warrior", "Dynamix", "Isometrix", "Accelerator", "Pilates X",
-        "Eccentric Upper", "Triometrics", "Eccentric Lower", "Incinerator",
-        "MMX", "Decelerator"
-    )
-    
-    return when (planType) {
-        com.allvens.p90xtracker.data.model.PlanType.P90X_CLASSIC,
-        com.allvens.p90xtracker.data.model.PlanType.P90X_LEAN,
-        com.allvens.p90xtracker.data.model.PlanType.P90X_DOUBLES -> p90xWorkouts
-        
-        com.allvens.p90xtracker.data.model.PlanType.P90X3_CLASSIC,
-        com.allvens.p90xtracker.data.model.PlanType.P90X3_LEAN,
-        com.allvens.p90xtracker.data.model.PlanType.P90X3_DOUBLES,
-        com.allvens.p90xtracker.data.model.PlanType.P90X3_MASS -> p90x3Workouts
-        
-        com.allvens.p90xtracker.data.model.PlanType.HYBRID_P90X_X3 -> p90xWorkouts + p90x3Workouts
-    }
+    return workouts
+        .filter { it.id != WorkoutData.restDay.id }
+        .map { it.name }
+        .distinct()
+        .sorted()
 }

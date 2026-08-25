@@ -17,52 +17,50 @@ enum class DayStatus {
 /**
  * Available workout plan types
  */
-enum class PlanType(val displayName: String, val description: String, val totalDays: Int) {
+enum class PlanType(val displayName: String, val description: String) {
     // P90X Plans
     P90X_CLASSIC(
         "P90X Classic",
-        "The original 90-day program. Balanced resistance training and cardio for overall fitness.",
-        90
+        "The original 90-day program. Balanced resistance training and cardio for overall fitness."
     ),
     P90X_LEAN(
         "P90X Lean",
-        "More cardio and core work. Great for weight loss and toning.",
-        90
+        "More cardio and core work. Great for weight loss and toning."
     ),
     P90X_DOUBLES(
         "P90X Doubles",
-        "Advanced plan with two-a-day workouts. Maximum calorie burn.",
-        90
+        "Advanced plan with two-a-day workouts. Maximum calorie burn."
     ),
 
     // P90X3 Plans
     P90X3_CLASSIC(
         "P90X3 Classic",
-        "30-minute workouts. Well-rounded for fat loss and muscle toning.",
-        90
+        "30-minute workouts. Well-rounded for fat loss and muscle toning."
     ),
     P90X3_LEAN(
         "P90X3 Lean",
-        "30-minute workouts with extra cardio focus. Leaner approach.",
-        90
+        "30-minute workouts with extra cardio focus. Leaner approach."
     ),
     P90X3_MASS(
         "P90X3 Mass",
-        "30-minute workouts focused on muscle hypertrophy.",
-        90
+        "30-minute workouts focused on muscle hypertrophy."
     ),
     P90X3_DOUBLES(
         "P90X3 Doubles",
-        "Two 30-minute sessions per day. Elite level.",
-        90
+        "Two 30-minute sessions per day. Elite level."
     ),
 
     // Hybrid Plans
     HYBRID_P90X_X3(
         "P90X + X3 Hybrid",
-        "P90X strength days with P90X3 cardio. Best of both worlds.",
-        90
-    )
+        "P90X strength days with P90X3 cardio. Best of both worlds."
+    );
+
+    /**
+     * Length of the program, taken from the generated schedule rather than hardcoded.
+     * Every plan is 13 weeks, so this is 91 - not the 90 the branding implies.
+     */
+    val totalDays: Int get() = PlanSchedules.getSchedule(this).size
 }
 
 /**
@@ -112,8 +110,11 @@ data class DayProgress(
     val date: LocalDate,
     val status: DayStatus = DayStatus.PENDING,
     val originalWorkoutId: String,
-    val workoutSequenceNumber: Int? = null, // Which workout in the 90-workout sequence (1-90). Null for SKIP/REST days
-    val swappedWithDay: Int? = null, // If workout was swapped
+    val workoutSequenceNumber: Int? = null, // Which workout in the program sequence. Null for SKIP/REST days
+    // True only for SKIP days the app filled in itself to bridge a gap between two completed
+    // workouts. Resetting a completion undoes those and leaves the user's own skips alone.
+    val autoSkipped: Boolean = false,
+    val swappedWithDay: Int? = null, // Dead: only the removed swap feature ever wrote this
     val notes: String? = null,
     val completedDate: LocalDate? = null // Date when workout was actually completed
 )

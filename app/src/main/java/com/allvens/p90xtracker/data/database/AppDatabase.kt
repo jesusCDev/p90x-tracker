@@ -36,7 +36,7 @@ class Converters {
 
 @Database(
     entities = [UserPlan::class, DayProgress::class],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -50,43 +50,56 @@ abstract class AppDatabase : RoomDatabase() {
         private var INSTANCE: AppDatabase? = null
         
         private val MIGRATION_1_2 = object : Migration(1, 2) {
-            override fun migrate(database: SupportSQLiteDatabase) {
+            override fun migrate(db: SupportSQLiteDatabase) {
                 // Add completedDate column to day_progress table
-                database.execSQL(
+                db.execSQL(
                     "ALTER TABLE day_progress ADD COLUMN completedDate TEXT"
                 )
                 // Set completedDate = date for all completed workouts
-                database.execSQL(
+                db.execSQL(
                     "UPDATE day_progress SET completedDate = date WHERE status = 'COMPLETED'"
                 )
             }
         }
         
         private val MIGRATION_2_3 = object : Migration(2, 3) {
-            override fun migrate(database: SupportSQLiteDatabase) {
+            override fun migrate(db: SupportSQLiteDatabase) {
                 // Add workoutSequenceNumber column
-                database.execSQL(
+                db.execSQL(
                     "ALTER TABLE day_progress ADD COLUMN workoutSequenceNumber INTEGER"
                 )
                 
                 // Assign sequence numbers to completed workouts based on completion date order
                 // Get all completed workouts ordered by completion date
-                val cursor = database.query(
-                    "SELECT dayNumber, planType FROM day_progress WHERE status = 'COMPLETED' ORDER BY completedDate ASC"
-                )
-                var sequenceNumber = 1
-                while (cursor.moveToNext()) {
-                    val dayNumber = cursor.getInt(0)
-                    val planType = cursor.getString(1)
-                    database.execSQL(
-                        "UPDATE day_progress SET workoutSequenceNumber = ? WHERE dayNumber = ? AND planType = ?",
-                        arrayOf(sequenceNumber, dayNumber, planType)
-                    )
-                    sequenceNumber++
+                db.query(
+                    "SELECT dayNumber, planType FROM day_progress WHERE status = 'COMPLETED' " +
+                        "ORDER BY completedDate ASC, dayNumber ASC"
+                ).use { cursor ->
+                    var sequenceNumber = 1
+                    while (cursor.moveToNext()) {
+                        val dayNumber = cursor.getInt(0)
+                        val planType = cursor.getString(1)
+                        db.execSQL(
+                            "UPDATE day_progress SET workoutSequenceNumber = ? WHERE dayNumber = ? AND planType = ?",
+                            arrayOf(sequenceNumber, dayNumber, planType)
+                        )
+                        sequenceNumber++
+                    }
                 }
-                cursor.close()
                 
                 // SKIP/REST/PENDING days keep workoutSequenceNumber as null
+            }
+        }
+
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Distinguishes app-filled SKIP days from ones the user set by hand, so that
+                // resetting a completion only undoes the app's own gap-fill.
+                db.execSQL(
+                    "ALTER TABLE day_progress ADD COLUMN autoSkipped INTEGER NOT NULL DEFAULT 0"
+                )
+                // Existing skips default to 0 (= user's own) on purpose: treating an unknown
+                // skip as manual leaves it in place, which is the non-destructive guess.
             }
         }
 
@@ -97,7 +110,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "p90x_tracker_database"
                 )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
                 INSTANCE = instance
                 instance

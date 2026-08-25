@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg width="108" height="108" viewBox="0 0 108 108" xmlns="http://www.w3.org/2000/svg">
-  <!-- Light background -->
-  <rect width="108" height="108" fill="#F5F5F5"/>
-  
-  <!-- Subtle green accent circle -->
-  <circle cx="54" cy="54" r="48" fill="#FFFFFF"/>
-  <circle cx="54" cy="54" r="42" fill="none" stroke="#E8F5E9" stroke-width="6"/>
-</svg>

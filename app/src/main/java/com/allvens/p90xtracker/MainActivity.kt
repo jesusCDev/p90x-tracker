@@ -36,11 +36,7 @@ class MainActivity : ComponentActivity() {
         val database = AppDatabase.getDatabase(applicationContext)
         val settingsManager = SettingsManager(applicationContext)
         val backupManager = BackupManager(applicationContext, database, settingsManager)
-        val repository = WorkoutRepository(
-            userPlanDao = database.userPlanDao(),
-            dayProgressDao = database.dayProgressDao(),
-            backupManager = backupManager
-        )
+        val repository = WorkoutRepository(database, backupManager)
 
         setContent {
             // Collect dark mode preference
@@ -58,24 +54,22 @@ class MainActivity : ComponentActivity() {
 
                 // Refresh widget + check if user has an active plan
                 LaunchedEffect(Unit) {
-                    scope.launch {
-                        WidgetUpdater.requestUpdate(applicationContext)
-                        val plan = repository.getActivePlanOnce()
-                        hasActivePlan = plan != null
-                        
-                        // If no active plan, check for backups
-                        if (plan == null) {
-                            val backupFolderUri = settingsManager.backupFolderUri.first()
-                            if (backupFolderUri != null) {
-                                try {
-                                    val backups = backupManager.listBackups(Uri.parse(backupFolderUri))
-                                    if (backups.isNotEmpty()) {
-                                        availableBackups = backups
-                                        showRestorePrompt = true
-                                    }
-                                } catch (e: Exception) {
-                                    e.printStackTrace()
+                    WidgetUpdater.requestUpdate(applicationContext)
+                    val plan = repository.getActivePlanOnce()
+                    hasActivePlan = plan != null
+
+                    // If no active plan, check for backups
+                    if (plan == null) {
+                        val backupFolderUri = settingsManager.backupFolderUri.first()
+                        if (backupFolderUri != null) {
+                            try {
+                                val backups = backupManager.listBackups(Uri.parse(backupFolderUri))
+                                if (backups.isNotEmpty()) {
+                                    availableBackups = backups
+                                    showRestorePrompt = true
                                 }
+                            } catch (e: Exception) {
+                                e.printStackTrace()
                             }
                         }
                     }

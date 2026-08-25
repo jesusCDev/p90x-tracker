@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.allvens.p90xtracker.notifications.NotificationReceiver
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -62,9 +63,9 @@ class SettingsManager(private val context: Context) {
 
     // CSV format: "1,1,1,1,1,1,1" = all days enabled (index 0=Sunday, 6=Saturday), "-1" = disabled
     val notificationDays: Flow<List<Boolean>> = context.dataStore.data.map { prefs ->
-        val csv = prefs[NOTIFICATION_DAYS] ?: "1,1,1,1,1,1,1"
-        if (csv == "-1") List(7) { false }
-        else csv.split(",").map { it.trim() == "1" }
+        val csv = prefs[NOTIFICATION_DAYS] ?: NotificationReceiver.ALL_DAYS
+        if (csv == NotificationReceiver.NO_DAYS) List(7) { false }
+        else List(7) { i -> csv.split(",").getOrNull(i)?.trim() == "1" }
     }
     
     suspend fun setVideoFolderPath(path: String) {
@@ -119,7 +120,7 @@ class SettingsManager(private val context: Context) {
     }
 
     suspend fun setNotificationDays(days: List<Boolean>) {
-        val csv = if (days.none { it }) "-1"
+        val csv = if (days.none { it }) NotificationReceiver.NO_DAYS
         else days.joinToString(",") { if (it) "1" else "0" }
 
         context.dataStore.edit { prefs ->
@@ -127,9 +128,9 @@ class SettingsManager(private val context: Context) {
         }
 
         // Mirror to SharedPreferences so the BroadcastReceiver can read synchronously
-        context.getSharedPreferences("notification_prefs", Context.MODE_PRIVATE)
+        context.getSharedPreferences(NotificationReceiver.PREFS, Context.MODE_PRIVATE)
             .edit()
-            .putString("notification_days", csv)
+            .putString(NotificationReceiver.KEY_DAYS, csv)
             .apply()
     }
 }

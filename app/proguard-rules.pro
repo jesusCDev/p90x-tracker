@@ -19,3 +19,21 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+# ---- Gson backup payload ----------------------------------------------------
+# BackupManager serialises these with reflection. R8 renames fields by default,
+# which makes every release-build backup unreadable by any other build.
+-keepattributes Signature, *Annotation*, EnclosingMethod, InnerClasses
+-keep class com.allvens.p90xtracker.data.BackupManager$BackupData { *; }
+-keep class com.allvens.p90xtracker.data.BackupManager$BackupSettings { *; }
+-keep class com.allvens.p90xtracker.data.model.UserPlan { *; }
+-keep class com.allvens.p90xtracker.data.model.DayProgress { *; }
+-keepclassmembers enum com.allvens.p90xtracker.data.model.** { *; }
+
+# Gson internals
+-dontwarn sun.misc.Unsafe
+-keep class com.google.gson.reflect.TypeToken { *; }
+-keep class * extends com.google.gson.reflect.TypeToken
+
+# Crash reports are useless without these.
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile

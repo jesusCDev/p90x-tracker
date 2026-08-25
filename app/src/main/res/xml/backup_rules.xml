@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!-- Include database files for automatic backup -->
+    <!-- Room database -->
     <include domain="database" path="." />
-    
-    <!-- Include shared preferences (DataStore) -->
-    <include domain="sharedpref" path="." />
-    <!-- Cache is automatically excluded and cannot be backed up -->
+
+    <!-- SharedPreferences used by the notification receiver -->
+    <include domain="sharedpref" path="notification_prefs.xml" />
+
+    <!-- DataStore (settings) lives in files/datastore, not the sharedpref domain -->
+    <include domain="file" path="datastore/" />
 </full-backup-content>

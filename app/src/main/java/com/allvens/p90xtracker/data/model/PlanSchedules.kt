@@ -1,11 +1,18 @@
 package com.allvens.p90xtracker.data.model
 
 /**
- * Generates the full 90-day schedule for each plan type
+ * Generates the full 13-week (91-day) schedule for each plan type.
  */
 object PlanSchedules {
 
-    fun getSchedule(planType: PlanType): List<ScheduledWorkout> {
+    // Schedules are pure functions of the plan type and get read on every calendar cell,
+    // widget dot, and totalDays lookup. Build each one once.
+    private val cache = java.util.EnumMap<PlanType, List<ScheduledWorkout>>(PlanType::class.java)
+
+    fun getSchedule(planType: PlanType): List<ScheduledWorkout> =
+        synchronized(cache) { cache.getOrPut(planType) { generate(planType) } }
+
+    private fun generate(planType: PlanType): List<ScheduledWorkout> {
         return when (planType) {
             PlanType.P90X_CLASSIC -> generateP90XClassic()
             PlanType.P90X_LEAN -> generateP90XLean()
@@ -48,7 +55,7 @@ object PlanSchedules {
             // P90X3 Doubles: second workout on Mon/Wed/Fri (not recovery weeks)
             val dayOfWeek = (scheduled.dayNumber - 1) % 7
             val isDoublesDay = !scheduled.isRecoveryWeek &&
-                               scheduled.workout.name != "Rest Day" &&
+                               scheduled.workout.id != WorkoutData.restDay.id &&
                                dayOfWeek in listOf(0, 2, 4)
             
             if (isDoublesDay) {

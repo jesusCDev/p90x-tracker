@@ -21,7 +21,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -37,8 +36,11 @@ import com.allvens.p90xtracker.data.model.WorkoutData
 import com.allvens.p90xtracker.data.repository.WorkoutRepository
 import com.allvens.p90xtracker.ui.theme.*
 import com.allvens.p90xtracker.widget.WidgetUpdater
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.time.LocalDate
@@ -61,9 +63,11 @@ fun HomeScreen(
     val videoFolderPath by settingsManager.videoFolderPath.collectAsState(initial = "")
     val scope = rememberCoroutineScope()
     val userPlan by repository.getActivePlan().collectAsState(initial = null)
-    val allProgress by userPlan?.let { plan ->
-        repository.getAllProgress(plan.planType).collectAsState(initial = emptyList())
-    } ?: remember { mutableStateOf(emptyList()) }
+    // Must not be inside a `userPlan?.let { }` - swapping collectAsState for a bare remember at
+    // the same slot corrupts the composition when userPlan flips null -> non-null.
+    val collectedProgress by remember(userPlan?.planType) {
+        userPlan?.planType?.let(repository::getAllProgress) ?: flowOf(emptyList())
+    }.collectAsState(initial = emptyList())
     
     // Backup warning state
     val hasCreatedBackup by settingsManager.hasCreatedBackup.collectAsState(initial = false)
@@ -81,14 +85,14 @@ fun HomeScreen(
 
     val plan = userPlan ?: return
 
-    // Calculate today's actual day number based on plan start date
-    val todayCalendarDay = (ChronoUnit.DAYS.between(plan.startDate, LocalDate.now()) + 1).toInt()
-        .coerceIn(1, plan.planType.totalDays)
-    val currentDayNumber = todayCalendarDay
+    // collectAsState holds the previous flow's last value until the new one emits, so rows
+    // belonging to a just-replaced plan can survive a frame.
+    val allProgress = collectedProgress.filter { it.planType == plan.planType }
+
+    val currentDayNumber = plan.dayNumberOn()
     
     var showChangePlanDialog by remember { mutableStateOf(false) }
     var selectedDay by remember { mutableStateOf(currentDayNumber) }
-    var swapConfirmDay by remember { mutableStateOf<Int?>(null) }
     var selectedTab by remember { mutableStateOf(0) } // 0 = Today, 1 = Coming Up
     
     // Update selectedDay when currentDay changes
@@ -96,21 +100,7 @@ fun HomeScreen(
         selectedDay = currentDayNumber
     }
     val schedule = remember(plan.planType) { repository.getSchedule(plan.planType) }
-    val currentWeek = ((currentDayNumber - 1) / 7) + 1
-    
-    // Get actual workout for today (accounting for swaps)
-    val todayProgress = allProgress.find { it.dayNumber == currentDayNumber }
-    val todayWorkout = remember(currentDayNumber, todayProgress?.originalWorkoutId, schedule) {
-        // If there's progress with a potentially swapped workout ID, use that
-        todayProgress?.let { progress ->
-            val workout = WorkoutData.allWorkouts[progress.originalWorkoutId]
-            workout?.let { w ->
-                // Find the base scheduled workout to get week/phase info
-                val baseScheduled = schedule.getOrNull(currentDayNumber - 1)
-                baseScheduled?.copy(workout = w)
-            }
-        } ?: schedule.getOrNull(currentDayNumber - 1)
-    }
+    val currentWeek = weekNumberFor(currentDayNumber)
 
     // Count completed days for stats
     val completedDays = allProgress.count { it.status == DayStatus.COMPLETED }
@@ -119,10 +109,6 @@ fun HomeScreen(
     // Check if ANY status has been set (not just completed)
     val hasAnyStatusSet = allProgress.any { it.status != DayStatus.PENDING }
     
-    // Screen height for calendar sizing
-    val configuration = LocalConfiguration.current
-    val screenHeight = configuration.screenHeightDp.dp
-
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -198,6 +184,7 @@ fun HomeScreen(
         // Month Calendar View
         MonthCalendarView(
             planStartDate = plan.startDate,
+            totalDays = plan.planType.totalDays,
             currentDay = currentDayNumber,
             selectedDay = selectedDay,
             allProgress = allProgress,
@@ -213,7 +200,7 @@ fun HomeScreen(
                 } else {
                     // Status set - just select the clicked day
                     val clickedDayNumber = ChronoUnit.DAYS.between(plan.startDate, clickedDate).toInt() + 1
-                    if (clickedDayNumber in 1..90) {
+                    if (clickedDayNumber in 1..plan.planType.totalDays) {
                         selectedDay = clickedDayNumber
                     }
                 }
@@ -241,14 +228,12 @@ fun HomeScreen(
                         val selectedDate = plan.startDate.plusDays((selectedDay - 1).toLong())
                         
                         // Check if this is a manually set skip (not auto-skip between completed workouts)
-                        val isManualSkip = if (selectedProgress?.status == DayStatus.SKIPPED) {
+                        val isManualSkip = if (selectedProgress.status == DayStatus.SKIPPED) {
                             val prevCompleted = allProgress
-                                .filter { it.status == DayStatus.COMPLETED && it.dayNumber < selectedDay }
-                                .maxByOrNull { it.dayNumber }
+                                .firstOrNull { it.status == DayStatus.COMPLETED && it.dayNumber < selectedDay }
                             val nextCompleted = allProgress
-                                .filter { it.status == DayStatus.COMPLETED && it.dayNumber > selectedDay }
-                                .minByOrNull { it.dayNumber }
-                            
+                                .firstOrNull { it.status == DayStatus.COMPLETED && it.dayNumber > selectedDay }
+
                             // If there's no completed workout before or after, it's manual
                             prevCompleted == null || nextCompleted == null
                         } else false
@@ -256,7 +241,7 @@ fun HomeScreen(
                         RestSkipDayCard(
                             dayNumber = selectedDay,
                             calendarDate = selectedDate,
-                            status = selectedProgress?.status ?: DayStatus.SKIPPED,
+                            status = selectedProgress.status,
                             onReset = if (isManualSkip) {
                                 {
                                     scope.launch {
@@ -271,41 +256,32 @@ fun HomeScreen(
                         // - If day has a workout sequence assigned, show that workout
                         // - Otherwise, show the next workout in the program sequence
                         val selectedWorkout = remember(selectedDay, selectedProgress, allProgress, schedule) {
-                            val workoutSeq = selectedProgress?.workoutSequenceNumber
-                            if (workoutSeq != null) {
-                                // This day has a workout assigned - show it
-                                schedule.getOrNull(workoutSeq - 1)
-                            } else {
-                                // No workout assigned - find next workout in sequence
-                                val maxSeq = allProgress.mapNotNull { it.workoutSequenceNumber }.maxOrNull() ?: 0
-                                val nextWorkoutNum = maxSeq + 1
-                                if (nextWorkoutNum <= 90) {
-                                    schedule.getOrNull(nextWorkoutNum - 1)
-                                } else null
-                            }
+                            scheduledWorkoutFor(selectedProgress, allProgress, schedule)
                         }
                         
                         // Today's Workout Card - main focus
                         selectedWorkout?.let { scheduled ->
                     // Find video files for primary and secondary workouts
-                val primaryVideoFile = remember(videoFolderPath, scheduled.workout.name) {
-                    if (videoFolderPath.isBlank()) null
-                    else findVideoFile(videoFolderPath, scheduled.workout.name)
-                }
-                val secondaryVideoFile = remember(videoFolderPath, scheduled.secondaryWorkout?.name) {
-                    scheduled.secondaryWorkout?.let { secondary ->
-                        if (videoFolderPath.isBlank()) null
-                        else findVideoFile(videoFolderPath, secondary.name)
+                // Directory scans and MediaMetadataRetriever are disk I/O - never during composition.
+                // produceState keeps the PREVIOUS value when its keys change - it only restarts
+                // the producer. Clear it first, or the play button briefly points at the last
+                // day's video file while the new lookup is still running.
+                val primaryVideo by produceState<VideoInfo?>(null, videoFolderPath, scheduled.workout.name) {
+                    value = null
+                    value = withContext(Dispatchers.IO) {
+                        resolveVideo(videoFolderPath, scheduled.workout.name)
                     }
                 }
-                
-                // Get actual video durations from files
-                val primaryDuration = remember(primaryVideoFile) {
-                    primaryVideoFile?.let { getVideoDurationMinutes(it) }
+                val secondaryVideo by produceState<VideoInfo?>(null, videoFolderPath, scheduled.secondaryWorkout?.name) {
+                    value = null
+                    value = withContext(Dispatchers.IO) {
+                        scheduled.secondaryWorkout?.let { resolveVideo(videoFolderPath, it.name) }
+                    }
                 }
-                val secondaryDuration = remember(secondaryVideoFile) {
-                    secondaryVideoFile?.let { getVideoDurationMinutes(it) }
-                }
+                val primaryVideoFile = primaryVideo?.file
+                val secondaryVideoFile = secondaryVideo?.file
+                val primaryDuration = primaryVideo?.durationMinutes
+                val secondaryDuration = secondaryVideo?.durationMinutes
                 
                 // Helper to play video
                 fun playVideo(file: File?) {
@@ -336,8 +312,7 @@ fun HomeScreen(
                 val selectedDate = plan.startDate.plusDays((selectedDay - 1).toLong())
                 
                 // Get workout sequence number to display
-                val workoutSeqNumber = selectedProgress?.workoutSequenceNumber 
-                    ?: (allProgress.mapNotNull { it.workoutSequenceNumber }.maxOrNull() ?: 0) + 1
+                val workoutSeqNumber = workoutSlotFor(selectedProgress, allProgress)
                 
                 // Check if this day is editable (only latest completed or any pending/future)
                 val latestCompletedDay = allProgress
@@ -361,29 +336,9 @@ fun HomeScreen(
                     isCurrentDay = selectedDay == currentDayNumber,
                     onPlayPrimary = {
                         scope.launch {
-                            // Mark as complete when video starts (if editable)
+                            // markDayComplete now fills the SKIP gap itself, in one transaction.
                             if (canEdit && selectedProgress?.status != DayStatus.COMPLETED) {
                                 repository.markDayComplete(selectedDay, plan.planType)
-                                
-                                // Auto-fill gaps between completed workouts as SKIP
-                                kotlinx.coroutines.delay(100)
-                                val completedDays = allProgress
-                                    .filter { it.status == DayStatus.COMPLETED || it.dayNumber == selectedDay }
-                                    .sortedBy { it.dayNumber }
-                                
-                                for (i in 0 until completedDays.size - 1) {
-                                    val startDay = completedDays[i].dayNumber
-                                    val endDay = completedDays[i + 1].dayNumber
-                                    
-                                    for (day in (startDay + 1) until endDay) {
-                                        val progress = allProgress.find { it.dayNumber == day }
-                                        if (progress?.status == DayStatus.PENDING) {
-                                            repository.markDaySkipped(day, plan.planType)
-                                        }
-                                    }
-                                }
-                                
-                                // Auto-advance to next day if viewing current day
                                 if (selectedDay == currentDayNumber) {
                                     repository.updateCurrentDay(selectedDay + 1)
                                 }
@@ -394,29 +349,9 @@ fun HomeScreen(
                     },
                     onPlaySecondary = {
                         scope.launch {
-                            // Mark as complete when video starts (if editable)
+                            // markDayComplete now fills the SKIP gap itself, in one transaction.
                             if (canEdit && selectedProgress?.status != DayStatus.COMPLETED) {
                                 repository.markDayComplete(selectedDay, plan.planType)
-                                
-                                // Auto-fill gaps between completed workouts as SKIP
-                                kotlinx.coroutines.delay(100)
-                                val completedDays = allProgress
-                                    .filter { it.status == DayStatus.COMPLETED || it.dayNumber == selectedDay }
-                                    .sortedBy { it.dayNumber }
-                                
-                                for (i in 0 until completedDays.size - 1) {
-                                    val startDay = completedDays[i].dayNumber
-                                    val endDay = completedDays[i + 1].dayNumber
-                                    
-                                    for (day in (startDay + 1) until endDay) {
-                                        val progress = allProgress.find { it.dayNumber == day }
-                                        if (progress?.status == DayStatus.PENDING) {
-                                            repository.markDaySkipped(day, plan.planType)
-                                        }
-                                    }
-                                }
-                                
-                                // Auto-advance to next day if viewing current day
                                 if (selectedDay == currentDayNumber) {
                                     repository.updateCurrentDay(selectedDay + 1)
                                 }
@@ -431,29 +366,6 @@ fun HomeScreen(
                             when (status) {
                                 DayStatus.COMPLETED -> {
                                     repository.markDayComplete(selectedDay, plan.planType)
-
-                                    // Wait for update
-                                    kotlinx.coroutines.delay(100)
-
-                                    // Auto-fill gaps between completed workouts as SKIP
-                                    val completedDays = allProgress
-                                        .filter { it.status == DayStatus.COMPLETED || it.dayNumber == selectedDay }
-                                        .sortedBy { it.dayNumber }
-
-                                    // For each gap between completed workouts, mark as SKIP
-                                    for (i in 0 until completedDays.size - 1) {
-                                        val startDay = completedDays[i].dayNumber
-                                        val endDay = completedDays[i + 1].dayNumber
-
-                                        for (day in (startDay + 1) until endDay) {
-                                            val progress = allProgress.find { it.dayNumber == day }
-                                            if (progress?.status == DayStatus.PENDING) {
-                                                repository.markDaySkipped(day, plan.planType)
-                                            }
-                                        }
-                                    }
-
-                                    // Auto-advance to next day
                                     repository.updateCurrentDay(selectedDay + 1)
                                 }
                                 DayStatus.SKIPPED -> repository.markDaySkipped(selectedDay, plan.planType)
@@ -461,27 +373,8 @@ fun HomeScreen(
                                     val weekStart = ((selectedDay - 1) / 7) * 7 + 1
                                     repository.markDayAsRest(selectedDay, plan.planType, weekStart)
                                 }
-                                DayStatus.PENDING -> {
-                                    repository.resetDayStatus(selectedDay, plan.planType)
-
-                                    // Wait for update
-                                    kotlinx.coroutines.delay(100)
-
-                                    // Un-skip days BEFORE this reset day back to the previous completed workout
-                                    val prevCompletedDay = allProgress
-                                        .filter { it.status == DayStatus.COMPLETED && it.dayNumber < selectedDay }
-                                        .maxByOrNull { it.dayNumber }
-
-                                    if (prevCompletedDay != null) {
-                                        // Reset all SKIP days between prevCompleted and selectedDay
-                                        for (day in (prevCompletedDay.dayNumber + 1) until selectedDay) {
-                                            val progress = allProgress.find { it.dayNumber == day }
-                                            if (progress?.status == DayStatus.SKIPPED) {
-                                                repository.resetDayStatus(day, plan.planType)
-                                            }
-                                        }
-                                    }
-                                }
+                                // resetDayStatus also un-skips the run back to the previous workout.
+                                DayStatus.PENDING -> repository.resetDayStatus(selectedDay, plan.planType)
                             }
                             WidgetUpdater.requestUpdate(context)
                         }
@@ -492,77 +385,14 @@ fun HomeScreen(
                 } else {
                     // Coming Up tab - centered
                     UpcomingWorkouts(
-                        currentDay = currentDayNumber,
                         schedule = schedule,
-                        allProgress = allProgress,
-                        onSwapRequest = { futureDay -> swapConfirmDay = futureDay }
+                        allProgress = allProgress
                     )
                 }
             }
         }
     }
     
-    // Swap confirmation dialog
-    swapConfirmDay?.let { futureDay ->
-        // Get actual workout names accounting for any previous swaps
-        val todayProgressSwap = allProgress.find { it.dayNumber == currentDayNumber }
-        val futureProgressSwap = allProgress.find { it.dayNumber == futureDay }
-        val todayName = todayProgressSwap?.let { WorkoutData.allWorkouts[it.originalWorkoutId]?.name }
-            ?: schedule.getOrNull(currentDayNumber - 1)?.workout?.name ?: "Today"
-        val futureName = futureProgressSwap?.let { WorkoutData.allWorkouts[it.originalWorkoutId]?.name }
-            ?: schedule.getOrNull(futureDay - 1)?.workout?.name ?: "Day $futureDay"
-        
-        AlertDialog(
-            onDismissRequest = { swapConfirmDay = null },
-            title = { Text("Swap Workouts?") },
-            text = {
-                Column {
-                    Text("Swap these workouts:")
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Day $currentDayNumber", style = MaterialTheme.typography.labelSmall, color = Crimson)
-                            Text(todayName, fontWeight = FontWeight.Bold)
-                        }
-                        Icon(
-                            Icons.Default.SwapHoriz,
-                            contentDescription = null,
-                            tint = SteelBlue,
-                            modifier = Modifier.padding(horizontal = 8.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.End) {
-                            Text("Day $futureDay", style = MaterialTheme.typography.labelSmall, color = SteelBlue)
-                            Text(futureName, fontWeight = FontWeight.Bold, textAlign = TextAlign.End)
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        scope.launch {
-                            repository.swapWorkouts(currentDayNumber, futureDay, plan.planType)
-                            WidgetUpdater.requestUpdate(context)
-                        }
-                        swapConfirmDay = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = SteelBlue)
-                ) {
-                    Text("SWAP")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { swapConfirmDay = null }) {
-                    Text("CANCEL")
-                }
-            }
-        )
-    }
-
     // Change Plan Dialog
     if (showChangePlanDialog) {
         AlertDialog(
@@ -592,6 +422,7 @@ fun HomeScreen(
 @Composable
 private fun MonthCalendarView(
     planStartDate: LocalDate,
+    totalDays: Int,
     currentDay: Int,
     selectedDay: Int,
     allProgress: List<DayProgress>,
@@ -677,6 +508,7 @@ private fun MonthCalendarView(
                         date = date,
                         isCurrentMonth = date.month == currentMonth.month,
                         planStartDate = planStartDate,
+                        totalDays = totalDays,
                         currentDay = currentDay,
                         selectedDay = selectedDay,
                         allProgress = allProgress,
@@ -694,6 +526,7 @@ private fun RowScope.MonthDateCell(
     date: LocalDate,
     isCurrentMonth: Boolean,
     planStartDate: LocalDate,
+    totalDays: Int,
     currentDay: Int,
     selectedDay: Int,
     allProgress: List<DayProgress>,
@@ -701,7 +534,7 @@ private fun RowScope.MonthDateCell(
     onClick: (LocalDate) -> Unit
 ) {
     val daysSinceStart = ChronoUnit.DAYS.between(planStartDate, date).toInt() + 1
-    val dayNumber = if (daysSinceStart in 1..90) daysSinceStart else null
+    val dayNumber = if (daysSinceStart in 1..totalDays) daysSinceStart else null
     val progress = dayNumber?.let { allProgress.find { it.dayNumber == dayNumber } }
     val status = progress?.status
     val isToday = date == LocalDate.now()
@@ -774,264 +607,6 @@ private fun RowScope.MonthDateCell(
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun CompactCalendarGrid(
-    totalDays: Int,
-    currentDay: Int,
-    selectedDay: Int,
-    progress: List<DayProgress>,
-    maxHeight: androidx.compose.ui.unit.Dp,
-    onDayClick: (Int) -> Unit
-) {
-    val totalWeeks = (totalDays + 6) / 7 // 13 weeks for 90 days
-    val currentWeek = (currentDay - 1) / 7
-    val lazyListState = rememberLazyListState()
-    
-    // Phase colors - subtle background tints
-    val phase1Color = ResistanceColor.copy(alpha = 0.08f)
-    val phase2Color = CardioColor.copy(alpha = 0.08f)
-    val phase3Color = PlyoColor.copy(alpha = 0.08f)
-    val recoveryColor = RecoveryColor.copy(alpha = 0.12f)
-    
-    // Auto-scroll to center current week in view
-    LaunchedEffect(currentWeek, lazyListState) {
-        // Wait for layout info to be available
-        kotlinx.coroutines.delay(100)
-        val layoutInfo = lazyListState.layoutInfo
-        val viewportHeight = layoutInfo.viewportSize.height
-        
-        // Estimate item height (row + spacing)
-        val estimatedItemHeight = viewportHeight / 5 // roughly 5 weeks visible
-        val centerOffset = (viewportHeight / 2) - (estimatedItemHeight / 2)
-        
-        // Scroll to current week with negative offset to center it
-        lazyListState.animateScrollToItem(
-            index = currentWeek.coerceIn(0, totalWeeks - 1),
-            scrollOffset = -centerOffset.coerceAtLeast(0)
-        )
-    }
-
-    Column(
-        modifier = Modifier
-            .padding(horizontal = 8.dp)
-            .heightIn(max = maxHeight)
-    ) {
-        // Header with legend
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "YOUR JOURNEY",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.sp
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                LegendChip(color = CompletedGreen, label = "Done")
-                LegendChip(color = SkippedYellow, label = "Skip")
-                LegendChip(color = RestBlue, label = "Rest")
-            }
-        }
-
-        // Scrollable calendar grid with week labels using LazyColumn
-        LazyColumn(
-            state = lazyListState,
-            modifier = Modifier.weight(1f)
-        ) {
-            items(totalWeeks) { week ->
-                val weekNum = week + 1
-                val isRecoveryWeek = weekNum == 4 || weekNum == 8 || weekNum == 13
-                val phase = when {
-                    weekNum <= 3 -> 1
-                    weekNum == 4 -> 0
-                    weekNum <= 7 -> 2
-                    weekNum == 8 -> 0
-                    weekNum <= 12 -> 3
-                    else -> 0
-                }
-                val phaseBgColor = when {
-                    isRecoveryWeek -> recoveryColor
-                    phase == 1 -> phase1Color
-                    phase == 2 -> phase2Color
-                    phase == 3 -> phase3Color
-                    else -> Color.Transparent
-                }
-                val isCurrentWeekRow = week == currentWeek
-                
-                Column {
-                    // Phase header at start of each phase
-                    if (weekNum == 1 || weekNum == 4 || weekNum == 5 || weekNum == 8 || weekNum == 9 || weekNum == 13) {
-                        val phaseLabel = when (weekNum) {
-                            1 -> "PHASE 1 • Foundation"
-                            4 -> "RECOVERY WEEK"
-                            5 -> "PHASE 2 • Strength"
-                            8 -> "RECOVERY WEEK"
-                            9 -> "PHASE 3 • Performance"
-                            13 -> "FINAL RECOVERY"
-                            else -> ""
-                        }
-                        val phaseColor = when (weekNum) {
-                            1 -> ResistanceColor
-                            4, 8, 13 -> RecoveryColor
-                            5 -> CardioColor
-                            9 -> PlyoColor
-                            else -> MaterialTheme.colorScheme.onBackground
-                        }
-                        
-                        if (week > 0) Spacer(modifier = Modifier.height(8.dp))
-                        
-                        Text(
-                            text = phaseLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontSize = 10.sp,
-                            color = phaseColor,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.5.sp,
-                            modifier = Modifier.padding(start = 4.dp, bottom = 4.dp)
-                        )
-                    }
-                    
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .then(
-                                if (isCurrentWeekRow) {
-                                    Modifier
-                                        .background(
-                                            Crimson.copy(alpha = 0.1f),
-                                            RoundedCornerShape(8.dp)
-                                        )
-                                        .border(1.dp, Crimson.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
-                                } else {
-                                    Modifier.background(phaseBgColor, RoundedCornerShape(6.dp))
-                                }
-                            )
-                            .padding(vertical = 3.dp, horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        // Week number label
-                        Text(
-                            text = "W$weekNum",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontSize = 9.sp,
-                            fontWeight = if (isCurrentWeekRow) FontWeight.Bold else FontWeight.Normal,
-                            color = if (isCurrentWeekRow) Crimson 
-                                   else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.4f),
-                            modifier = Modifier.width(24.dp)
-                        )
-                        
-                        // Days in this week
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            for (dayOfWeek in 0 until 7) {
-                                val dayNumber = week * 7 + dayOfWeek + 1
-                                if (dayNumber <= totalDays) {
-                                    val dayProgress = progress.find { it.dayNumber == dayNumber }
-                                    ProgressDayCell(
-                                        dayNumber = dayNumber,
-                                        status = dayProgress?.status ?: DayStatus.PENDING,
-                                        isCurrentDay = dayNumber == currentDay,
-                                        isSelectedDay = dayNumber == selectedDay,
-                                        isFuture = dayNumber > currentDay,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { onDayClick(dayNumber) }
-                                    )
-                                } else {
-                                    Spacer(modifier = Modifier.weight(1f))
-                                }
-                            }
-                        }
-                    }
-                    
-                    Spacer(modifier = Modifier.height(2.dp))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun LegendChip(color: Color, label: String) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(3.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(10.dp)
-                .background(color, CircleShape)
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            fontSize = 9.sp,
-            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
-        )
-    }
-}
-
-@Composable
-private fun ProgressDayCell(
-    dayNumber: Int,
-    status: DayStatus,
-    isCurrentDay: Boolean,
-    isSelectedDay: Boolean,
-    isFuture: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    val backgroundColor = when {
-        isCurrentDay -> Crimson
-        status == DayStatus.COMPLETED -> CompletedGreen
-        status == DayStatus.SKIPPED -> SkippedYellow
-        status == DayStatus.REST_DAY -> RestBlue
-        isFuture -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-        else -> MaterialTheme.colorScheme.surfaceVariant
-    }
-
-    val textColor = when {
-        isCurrentDay -> PureWhite
-        status == DayStatus.COMPLETED -> PureWhite
-        status == DayStatus.SKIPPED -> Obsidian
-        status == DayStatus.REST_DAY -> PureWhite
-        isFuture -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
-        else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
-    }
-    
-    // Add ring effect for current day or selection indicator
-    val borderMod = when {
-        isSelectedDay && isCurrentDay -> Modifier.border(2.dp, PureWhite, CircleShape)
-        isSelectedDay -> Modifier.border(2.dp, SteelBlue, CircleShape)
-        isCurrentDay -> Modifier.border(2.dp, PureWhite.copy(alpha = 0.5f), CircleShape)
-        else -> Modifier
-    }
-
-    Box(
-        modifier = modifier
-            .aspectRatio(1f)
-            .clip(CircleShape)
-            .then(borderMod)
-            .background(backgroundColor)
-            .clickable { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = dayNumber.toString(),
-            style = MaterialTheme.typography.labelMedium,
-            fontSize = 11.sp,
-            color = textColor,
-            fontWeight = if (isCurrentDay) FontWeight.ExtraBold else FontWeight.Medium
-        )
     }
 }
 
@@ -1457,7 +1032,7 @@ private fun TodayWorkoutCard(
                                 DayStatus.COMPLETED -> CompletedGreen.copy(alpha = 0.15f)
                                 DayStatus.SKIPPED -> SkippedYellow.copy(alpha = 0.15f)
                                 DayStatus.REST_DAY -> RestBlue.copy(alpha = 0.15f)
-                                else -> Color.Transparent
+                                DayStatus.PENDING -> Color.Transparent
                             },
                             RoundedCornerShape(8.dp)
                         )
@@ -1470,14 +1045,14 @@ private fun TodayWorkoutCard(
                             DayStatus.COMPLETED -> Icons.Default.CheckCircle
                             DayStatus.SKIPPED -> Icons.Default.SkipNext
                             DayStatus.REST_DAY -> Icons.Default.Hotel
-                            else -> Icons.Default.Check
+                            DayStatus.PENDING -> Icons.Default.Check
                         },
                         null,
                         tint = when (currentStatus) {
                             DayStatus.COMPLETED -> CompletedGreen
                             DayStatus.SKIPPED -> SkippedYellow
                             DayStatus.REST_DAY -> RestBlue
-                            else -> Color.Gray
+                            DayStatus.PENDING -> Color.Gray
                         },
                         modifier = Modifier.size(18.dp)
                     )
@@ -1487,14 +1062,14 @@ private fun TodayWorkoutCard(
                             DayStatus.COMPLETED -> "Completed! Moving to next day..."
                             DayStatus.SKIPPED -> "Skipped. Moving to next day..."
                             DayStatus.REST_DAY -> "Rest day set. Moving on..."
-                            else -> ""
+                            DayStatus.PENDING -> ""
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = when (currentStatus) {
                             DayStatus.COMPLETED -> CompletedGreen
                             DayStatus.SKIPPED -> SkippedYellow
                             DayStatus.REST_DAY -> RestBlue
-                            else -> Color.Gray
+                            DayStatus.PENDING -> Color.Gray
                         },
                         fontWeight = FontWeight.Medium
                     )
@@ -1647,17 +1222,15 @@ private fun StatusChip(
 
 @Composable
 private fun UpcomingWorkouts(
-    currentDay: Int,
     schedule: List<ScheduledWorkout>,
-    allProgress: List<DayProgress>,
-    onSwapRequest: (Int) -> Unit
+    allProgress: List<DayProgress>
 ) {
     // Get next workout sequences (not calendar days)
     val maxCompletedSeq = allProgress.mapNotNull { it.workoutSequenceNumber }.maxOrNull() ?: 0
     val nextWorkoutSeq = maxCompletedSeq + 1
     
     // Show next 5 workouts in the program sequence
-    val upcomingWorkouts = (nextWorkoutSeq until (nextWorkoutSeq + 5).coerceAtMost(91))
+    val upcomingWorkouts = (nextWorkoutSeq until (nextWorkoutSeq + 5).coerceAtMost(schedule.size + 1))
         .mapNotNull { seqNum ->
             schedule.getOrNull(seqNum - 1)?.let { scheduled ->
                 seqNum to scheduled
@@ -1787,61 +1360,6 @@ private fun UpcomingWorkoutItem(
 }
 
 @Composable
-private fun ViewingDayBanner(
-    viewingDay: Int,
-    currentDay: Int,
-    onSetAsCurrent: () -> Unit,
-    onReturnToToday: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(SteelBlue.copy(alpha = 0.15f))
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.weight(1f)
-        ) {
-            Icon(
-                Icons.Default.Visibility,
-                contentDescription = null,
-                tint = SteelBlue,
-                modifier = Modifier.size(20.dp)
-            )
-            Text(
-                text = "Viewing Day $viewingDay",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                color = SteelBlue
-            )
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextButton(
-                onClick = onSetAsCurrent,
-                colors = ButtonDefaults.textButtonColors(contentColor = SteelBlue)
-            ) {
-                Text("Set as Today", style = MaterialTheme.typography.labelSmall)
-            }
-            IconButton(
-                onClick = onReturnToToday,
-                modifier = Modifier.size(32.dp)
-            ) {
-                Icon(
-                    Icons.Default.Today,
-                    contentDescription = "Return to today",
-                    tint = Crimson,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun BackupWarningBanner(
     onDismiss: () -> Unit,
     onNavigateToSettings: () -> Unit
@@ -1920,6 +1438,15 @@ private fun getCategoryColor(category: WorkoutCategory): Color {
     }
 }
 
+data class VideoInfo(val file: File, val durationMinutes: Int?)
+
+/** Blocking - callers must be on Dispatchers.IO. */
+private fun resolveVideo(basePath: String, workoutName: String): VideoInfo? {
+    if (basePath.isBlank()) return null
+    val file = findVideoFile(basePath, workoutName) ?: return null
+    return VideoInfo(file, getVideoDurationMinutes(file))
+}
+
 /**
  * Find video file by workout name.
  * Searches in subfolders: p90x/, P90X3/, and root folder.
@@ -1946,11 +1473,14 @@ private fun findVideoFile(basePath: String, workoutName: String): File? {
  */
 private fun getVideoDurationMinutes(file: File): Int? {
     return try {
-        val retriever = MediaMetadataRetriever()
-        retriever.setDataSource(file.absolutePath)
-        val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-        retriever.release()
-        durationMs?.let { (it / 60000).toInt() } // Convert ms to minutes
+        // `use` matters: the old code called release() only on the success path, leaking the
+        // native retriever whenever setDataSource threw.
+        MediaMetadataRetriever().use { retriever ->
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.let { (it / 60000).toInt() }
+        }
     } catch (e: Exception) {
         null
     }

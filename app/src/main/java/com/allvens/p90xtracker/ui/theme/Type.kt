@@ -2,11 +2,8 @@ package com.allvens.p90xtracker.ui.theme
 
 import androidx.compose.material3.Typography
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.Font
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
-import com.allvens.p90xtracker.R
 
 // Using system fonts with distinctive weights for now
 // Can be replaced with custom fonts like Bebas Neue, Oswald, or Barlow Condensed

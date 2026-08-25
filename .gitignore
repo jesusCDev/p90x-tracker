@@ -112,3 +112,13 @@ videos/
 *.mp4
 *.mkv
 *.avi
+
+# ---- Not needed for the app to build or run --------------------------------
+# Policy: only app code is committed. Working notes, guides, IDE state and design
+# sources stay out of the repo.
+tasks/
+.remember/
+CLAUDE.md
+*_GUIDE.md
+resources/
+.idea/
