@@ -26,11 +26,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import android.content.Intent
-import android.media.MediaMetadataRetriever
 import android.net.Uri
-import androidx.core.content.FileProvider
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.widget.Toast
 import com.allvens.p90xtracker.data.SettingsManager
+import com.allvens.p90xtracker.data.VideoLibrary
 import com.allvens.p90xtracker.data.model.*
 import com.allvens.p90xtracker.data.model.WorkoutData
 import com.allvens.p90xtracker.data.repository.WorkoutRepository
@@ -41,7 +46,6 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.text.SimpleDateFormat
 import java.time.LocalDate
 import java.time.YearMonth
@@ -60,7 +64,30 @@ fun HomeScreen(
     onNavigateToCalendar: () -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val videoFolderPath by settingsManager.videoFolderPath.collectAsState(initial = "")
+    val videoFolderUri by settingsManager.videoFolderUri.collectAsState(initial = null)
+    // Re-list the folder whenever the screen comes back to the foreground: the user may have
+    // added or removed files, or the grant may have been revoked, while a player or a file
+    // manager was in front. The first ON_RESUME is the one delivered on registration; skip it
+    // so startup doesn't index twice.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var resumeTick by remember { mutableIntStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        var registered = false
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (registered) resumeTick++ else registered = true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    // One listing of the picked folder per folder change or resume; per-day lookups hit the map.
+    val videoIndex by produceState<VideoLibrary.Index?>(null, videoFolderUri, resumeTick) {
+        value = null
+        value = videoFolderUri?.let { uri ->
+            withContext(Dispatchers.IO) { VideoLibrary.index(context, uri) }
+        }
+    }
     val scope = rememberCoroutineScope()
     val userPlan by repository.getActivePlan().collectAsState(initial = null)
     // Must not be inside a `userPlan?.let { }` - swapping collectAsState for a bare remember at
@@ -266,46 +293,41 @@ fun HomeScreen(
                 // produceState keeps the PREVIOUS value when its keys change - it only restarts
                 // the producer. Clear it first, or the play button briefly points at the last
                 // day's video file while the new lookup is still running.
-                val primaryVideo by produceState<VideoInfo?>(null, videoFolderPath, scheduled.workout.name) {
+                val primaryVideo by produceState<VideoInfo?>(null, videoIndex, scheduled.workout.name) {
                     value = null
                     value = withContext(Dispatchers.IO) {
-                        resolveVideo(videoFolderPath, scheduled.workout.name)
+                        resolveVideo(context, videoIndex, scheduled.workout.name)
                     }
                 }
-                val secondaryVideo by produceState<VideoInfo?>(null, videoFolderPath, scheduled.secondaryWorkout?.name) {
+                val secondaryVideo by produceState<VideoInfo?>(null, videoIndex, scheduled.secondaryWorkout?.name) {
                     value = null
                     value = withContext(Dispatchers.IO) {
-                        scheduled.secondaryWorkout?.let { resolveVideo(videoFolderPath, it.name) }
+                        scheduled.secondaryWorkout?.let { resolveVideo(context, videoIndex, it.name) }
                     }
                 }
-                val primaryVideoFile = primaryVideo?.file
-                val secondaryVideoFile = secondaryVideo?.file
+                val primaryVideoUri = primaryVideo?.uri
+                val secondaryVideoUri = secondaryVideo?.uri
                 val primaryDuration = primaryVideo?.durationMinutes
                 val secondaryDuration = secondaryVideo?.durationMinutes
-                
-                // Helper to play video
-                fun playVideo(file: File?) {
-                    file?.let { f ->
-                        try {
-                            val uri = FileProvider.getUriForFile(
-                                context,
-                                "${context.packageName}.fileprovider",
-                                f
-                            )
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(uri, "video/*")
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            context.startActivity(intent)
-                        } catch (e: Exception) {
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(Uri.parse("file://${f.absolutePath}"), "video/*")
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            context.startActivity(intent)
-                        }
+
+                fun playVideo(uri: Uri?) {
+                    uri ?: return
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "video/*")
+                        // Passes on the read our persisted tree grant gives us, so the player
+                        // can open a document that MediaStore doesn't index.
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
+                    val message = try {
+                        context.startActivity(intent)
+                        null
+                    } catch (e: ActivityNotFoundException) {
+                        "No video player found"
+                    } catch (e: SecurityException) {
+                        // Our grant on the folder is gone; the index is stale until next resume.
+                        "Can't read this video. Choose the folder again in Settings."
+                    }
+                    message?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
                 }
                 
                 // Calculate calendar date for selected day
@@ -328,9 +350,9 @@ fun HomeScreen(
                     scheduledWorkout = scheduled,
                     dayProgress = selectedProgress,
                     canEditStatus = canEdit,
-                    primaryVideoFile = primaryVideoFile,
+                    primaryVideoUri = primaryVideoUri,
                     primaryDuration = primaryDuration,
-                    secondaryVideoFile = secondaryVideoFile,
+                    secondaryVideoUri = secondaryVideoUri,
                     secondaryDuration = secondaryDuration,
                     currentTimeMillis = currentTimeMillis,
                     isCurrentDay = selectedDay == currentDayNumber,
@@ -345,7 +367,7 @@ fun HomeScreen(
                                 WidgetUpdater.requestUpdate(context)
                             }
                         }
-                        playVideo(primaryVideoFile)
+                        playVideo(primaryVideoUri)
                     },
                     onPlaySecondary = {
                         scope.launch {
@@ -358,7 +380,7 @@ fun HomeScreen(
                                 WidgetUpdater.requestUpdate(context)
                             }
                         }
-                        playVideo(secondaryVideoFile)
+                        playVideo(secondaryVideoUri)
                     },
                     onUpdateStatus = { status ->
                         scope.launch {
@@ -618,9 +640,9 @@ private fun TodayWorkoutCard(
     scheduledWorkout: ScheduledWorkout,
     dayProgress: DayProgress?,
     canEditStatus: Boolean,
-    primaryVideoFile: File?,
+    primaryVideoUri: Uri?,
     primaryDuration: Int?,
-    secondaryVideoFile: File?,
+    secondaryVideoUri: Uri?,
     secondaryDuration: Int?,
     currentTimeMillis: Long,
     isCurrentDay: Boolean,
@@ -632,8 +654,8 @@ private fun TodayWorkoutCard(
     val secondaryWorkout = scheduledWorkout.secondaryWorkout
     val categoryColor = getCategoryColor(primaryWorkout.category)
     val currentStatus = dayProgress?.status ?: DayStatus.PENDING
-    val primaryVideoAvailable = primaryVideoFile != null && primaryVideoFile.exists() && primaryVideoFile.canRead()
-    val secondaryVideoAvailable = secondaryVideoFile != null && secondaryVideoFile.exists() && secondaryVideoFile.canRead()
+    val primaryVideoAvailable = primaryVideoUri != null
+    val secondaryVideoAvailable = secondaryVideoUri != null
     
     // Calculate end times based on current time
     val timeFormat = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
@@ -1438,50 +1460,10 @@ private fun getCategoryColor(category: WorkoutCategory): Color {
     }
 }
 
-data class VideoInfo(val file: File, val durationMinutes: Int?)
+data class VideoInfo(val uri: Uri, val durationMinutes: Int?)
 
 /** Blocking - callers must be on Dispatchers.IO. */
-private fun resolveVideo(basePath: String, workoutName: String): VideoInfo? {
-    if (basePath.isBlank()) return null
-    val file = findVideoFile(basePath, workoutName) ?: return null
-    return VideoInfo(file, getVideoDurationMinutes(file))
-}
-
-/**
- * Find video file by workout name.
- * Searches in subfolders: p90x/, P90X3/, and root folder.
- * Supports .mp4, .mkv, .avi, .m4v extensions.
- */
-private fun findVideoFile(basePath: String, workoutName: String): File? {
-    val extensions = listOf(".mp4", ".mkv", ".avi", ".m4v")
-    val subfolders = listOf("p90x", "P90X3", "p90x3", "P90X", "") // empty string = root
-    
-    for (subfolder in subfolders) {
-        val folder = if (subfolder.isEmpty()) File(basePath) else File(basePath, subfolder)
-        if (!folder.exists()) continue
-        
-        for (ext in extensions) {
-            val videoFile = File(folder, "$workoutName$ext")
-            if (videoFile.exists() && videoFile.canRead()) return videoFile
-        }
-    }
-    return null
-}
-
-/**
- * Get video duration in minutes using MediaMetadataRetriever.
- */
-private fun getVideoDurationMinutes(file: File): Int? {
-    return try {
-        // `use` matters: the old code called release() only on the success path, leaking the
-        // native retriever whenever setDataSource threw.
-        MediaMetadataRetriever().use { retriever ->
-            retriever.setDataSource(file.absolutePath)
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull()
-                ?.let { (it / 60000).toInt() }
-        }
-    } catch (e: Exception) {
-        null
-    }
+private fun resolveVideo(context: Context, index: VideoLibrary.Index?, workoutName: String): VideoInfo? {
+    val uri = index?.find(workoutName) ?: return null
+    return VideoInfo(uri, VideoLibrary.durationMinutes(context, uri))
 }

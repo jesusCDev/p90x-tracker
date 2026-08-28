@@ -1,6 +1,7 @@
 package com.allvens.p90xtracker.data
 
 import android.content.Context
+import android.net.Uri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -17,7 +18,9 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 class SettingsManager(private val context: Context) {
     
     companion object {
-        private val VIDEO_FOLDER_PATH = stringPreferencesKey("video_folder_path")
+        private val VIDEO_FOLDER_URI = stringPreferencesKey("video_folder_uri")
+        // Typed filesystem path from before the folder picker. Never usable again.
+        private val LEGACY_VIDEO_FOLDER_PATH = stringPreferencesKey("video_folder_path")
         private val IS_DARK_MODE = booleanPreferencesKey("is_dark_mode")
         private val BACKUP_FOLDER_URI = stringPreferencesKey("backup_folder_uri")
         private val HAS_CREATED_BACKUP = booleanPreferencesKey("has_created_backup")
@@ -28,8 +31,9 @@ class SettingsManager(private val context: Context) {
         private val NOTIFICATION_DAYS = stringPreferencesKey("notification_days")
     }
     
-    val videoFolderPath: Flow<String> = context.dataStore.data.map { prefs ->
-        prefs[VIDEO_FOLDER_PATH] ?: ""
+    /** Tree URI from the system folder picker, or null when no usable folder is set. */
+    val videoFolderUri: Flow<Uri?> = context.dataStore.data.map { prefs ->
+        prefs[VIDEO_FOLDER_URI]?.takeIf { it.startsWith("content://") }?.let(Uri::parse)
     }
     
     // null = system default, true = dark, false = light
@@ -68,9 +72,10 @@ class SettingsManager(private val context: Context) {
         else List(7) { i -> csv.split(",").getOrNull(i)?.trim() == "1" }
     }
     
-    suspend fun setVideoFolderPath(path: String) {
+    suspend fun setVideoFolderUri(uri: Uri?) {
         context.dataStore.edit { prefs ->
-            prefs[VIDEO_FOLDER_PATH] = path
+            if (uri == null) prefs.remove(VIDEO_FOLDER_URI) else prefs[VIDEO_FOLDER_URI] = uri.toString()
+            prefs.remove(LEGACY_VIDEO_FOLDER_PATH)
         }
     }
     

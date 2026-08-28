@@ -1,6 +1,7 @@
 package com.allvens.p90xtracker.ui.screens.settings
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -27,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -35,6 +37,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.allvens.p90xtracker.data.BackupManager
 import com.allvens.p90xtracker.data.SettingsManager
+import com.allvens.p90xtracker.data.VideoLibrary
 import com.allvens.p90xtracker.data.database.AppDatabase
 import com.allvens.p90xtracker.data.model.DayStatus
 import com.allvens.p90xtracker.data.model.PlanSchedules
@@ -44,11 +47,11 @@ import com.allvens.p90xtracker.data.repository.WorkoutRepository
 import com.allvens.p90xtracker.notifications.WorkoutNotificationManager
 import com.allvens.p90xtracker.ui.theme.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.util.Date
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -61,9 +64,7 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val videoPath by settingsManager.videoFolderPath.collectAsState(initial = "")
-    var editingPath by remember { mutableStateOf(false) }
-    var tempPath by remember(videoPath) { mutableStateOf(videoPath) }
+    val videoFolderUri by settingsManager.videoFolderUri.collectAsState(initial = null)
     
     // Theme settings
     val darkModePref by settingsManager.isDarkMode.collectAsState(initial = null)
@@ -140,23 +141,40 @@ fun SettingsScreen(
         }
     }
 
-    // Permission handling
-    val requiredPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        Manifest.permission.READ_MEDIA_VIDEO
-    } else {
-        Manifest.permission.READ_EXTERNAL_STORAGE
-    }
-    
-    var hasPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, requiredPermission) == PackageManager.PERMISSION_GRANTED
-        )
-    }
-    
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        hasPermission = isGranted
+    // Video folder picker. Access goes through the DocumentsProvider, so a folder hidden from
+    // media players (dot-name or .nomedia) still works. A typed path under READ_MEDIA_VIDEO
+    // did not: MediaStore classifies hidden folders as nothing, and that permission only
+    // unlocks files it classifies as video.
+    val videoFolderPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        // Not every provider offers a persistable grant, and taking one can throw. Without it
+        // the folder is useless after the next process restart, so refuse rather than store it.
+        val resolver = context.contentResolver
+        val persisted = runCatching {
+            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }.isSuccess && resolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+        if (!persisted) {
+            showVideoScanResult = VideoScanResult(folderExists = false, emptyList(), emptyList())
+            return@rememberLauncherForActivityResult
+        }
+        val previous = videoFolderUri
+        scope.launch {
+            // Persist the new folder before releasing the old grant, and don't let a
+            // navigation-cancelled scope leave the two out of step.
+            withContext(NonCancellable) {
+                settingsManager.setVideoFolderUri(uri)
+                if (previous != null && previous != uri) {
+                    runCatching {
+                        resolver.releasePersistableUriPermission(previous, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+            }
+            showVideoScanResult = withContext(Dispatchers.IO) {
+                scanVideoFolder(context, uri, userPlan?.planType)
+            }
+        }
     }
     
     // Backup folder picker - for initial setup or changing folder
@@ -231,50 +249,6 @@ fun SettingsScreen(
                 .padding(16.dp)
                 .verticalScroll(rememberScrollState())
         ) {
-            // Permission warning if not granted
-            if (!hasPermission) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = Crimson.copy(alpha = 0.15f)
-                    ),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            Icons.Default.Warning,
-                            contentDescription = null,
-                            tint = Crimson,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Storage Permission Required",
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = Crimson
-                            )
-                            Text(
-                                text = "Grant permission to play workout videos",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
-                            )
-                        }
-                        Button(
-                            onClick = { permissionLauncher.launch(requiredPermission) },
-                            colors = ButtonDefaults.buttonColors(containerColor = Crimson)
-                        ) {
-                            Text("GRANT")
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(16.dp))
-            }
-            
             // Appearance Section
             Text(
                 text = "APPEARANCE",
@@ -666,7 +640,7 @@ fun SettingsScreen(
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = "Path to your P90X video files",
+                                text = "Folder with your P90X video files",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                             )
@@ -675,76 +649,32 @@ fun SettingsScreen(
                     
                     Spacer(modifier = Modifier.height(12.dp))
                     
-                    if (editingPath) {
-                        OutlinedTextField(
-                            value = tempPath,
-                            onValueChange = { tempPath = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            placeholder = { Text("/storage/emulated/0/P90X") },
-                            singleLine = true,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = SteelBlue,
-                                cursorColor = SteelBlue
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                MaterialTheme.colorScheme.surfaceVariant,
+                                RoundedCornerShape(8.dp)
                             )
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = videoFolderUri?.let { VideoLibrary.folderLabel(it) } ?: "Not set",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (videoFolderUri == null)
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+                            else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
-                        
-                        Spacer(modifier = Modifier.height(8.dp))
-                        
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = { videoFolderPickerLauncher.launch(videoFolderUri) },
+                            colors = ButtonDefaults.buttonColors(containerColor = SteelBlue)
                         ) {
-                            TextButton(onClick = { 
-                                editingPath = false
-                                tempPath = videoPath
-                            }) {
-                                Text("Cancel")
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Button(
-                                onClick = {
-                                    val pathToSave = tempPath
-                                    editingPath = false
-                                    scope.launch {
-                                        settingsManager.setVideoFolderPath(pathToSave)
-                                        showVideoScanResult = withContext(Dispatchers.IO) {
-                                            scanVideoFolder(pathToSave, userPlan?.planType)
-                                        }
-                                    }
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = SteelBlue
-                                )
-                            ) {
-                                Text("Save")
-                            }
-                        }
-                    } else {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(
-                                    MaterialTheme.colorScheme.surfaceVariant,
-                                    RoundedCornerShape(8.dp)
-                                )
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = if (videoPath.isBlank()) "Not set" else videoPath,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (videoPath.isBlank()) 
-                                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
-                                else MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f)
-                            )
-                            IconButton(onClick = { editingPath = true }) {
-                                Icon(
-                                    Icons.Default.Edit,
-                                    contentDescription = "Edit",
-                                    tint = SteelBlue
-                                )
-                            }
+                            Text(if (videoFolderUri == null) "CHOOSE" else "CHANGE")
                         }
                     }
                     
@@ -768,187 +698,224 @@ fun SettingsScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Place your workout videos in a folder with filenames matching the workout names (e.g., 'Chest & Back.mp4')",
+                            text = "Name each video after its workout, e.g. 'Chest & Back.mp4'. Subfolders one level down are searched too. To keep them out of media players, put an empty file named .nomedia in the folder.",
                             style = MaterialTheme.typography.bodySmall,
                             color = SteelBlue
                         )
                     }
                     
-                    // Video status section (always visible when path is set)
-                    if (videoPath.isNotBlank()) {
+                    // Video status section (always visible when a folder is set)
+                    videoFolderUri?.let { folder ->
                         Spacer(modifier = Modifier.height(16.dp))
                         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                         Spacer(modifier = Modifier.height(12.dp))
                         
                         // Directory scan is disk I/O - keep it off the composition thread.
-                        val currentScanResult by produceState(
-                            VideoScanResult(true, emptyList(), emptyList()),
-                            videoPath,
+                        // Null while a scan is running: produceState keeps the previous value
+                        // across key changes, which would show the last folder's results.
+                        val currentScanResult by produceState<VideoScanResult?>(
+                            null,
+                            folder,
                             userPlan?.planType
                         ) {
+                            value = null
                             value = withContext(Dispatchers.IO) {
-                                scanVideoFolder(videoPath, userPlan?.planType)
+                                scanVideoFolder(context, folder, userPlan?.planType)
                             }
                         }
-                        
-                        var showLinkedVideos by remember { mutableStateOf(false) }
-                        var showMissingVideos by remember { mutableStateOf(true) } // Default open for missing
-                        
-                        // Summary row
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+
+                        val scan = currentScanResult
+                        if (scan == null) {
                             Text(
-                                text = "Video Status",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium
+                                text = "Scanning folder...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                             )
-                            Row {
-                                Surface(
-                                    color = CompletedGreen.copy(alpha = 0.2f),
-                                    shape = RoundedCornerShape(4.dp)
+                        } else {
+                            if (!scan.folderExists) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(Crimson.copy(alpha = 0.12f), RoundedCornerShape(8.dp))
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    Icon(
+                                        Icons.Default.Error,
+                                        contentDescription = null,
+                                        tint = Crimson,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = "${currentScanResult.foundVideos.size} linked",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = CompletedGreen,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        text = "This folder can't be read any more. Choose it again.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Crimson
                                     )
                                 }
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Surface(
-                                    color = if (currentScanResult.missingVideos.isEmpty()) 
-                                        CompletedGreen.copy(alpha = 0.2f) else Crimson.copy(alpha = 0.2f),
-                                    shape = RoundedCornerShape(4.dp)
+                                Spacer(modifier = Modifier.height(8.dp))
+                            } else {
+                        
+                                var showLinkedVideos by remember { mutableStateOf(false) }
+                                var showMissingVideos by remember { mutableStateOf(true) } // Default open for missing
+                        
+                                // Summary row
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "${currentScanResult.missingVideos.size} missing",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (currentScanResult.missingVideos.isEmpty()) 
-                                            CompletedGreen else Crimson,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        text = "Video Status",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium
                                     )
-                                }
-                            }
-                        }
-                        
-                        Spacer(modifier = Modifier.height(8.dp))
-                        
-                        // Linked videos expandable
-                        if (currentScanResult.foundVideos.isNotEmpty()) {
-                            Surface(
-                                onClick = { showLinkedVideos = !showLinkedVideos },
-                                color = CompletedGreen.copy(alpha = 0.1f),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Column {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(10.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Icon(
-                                                Icons.Default.CheckCircle,
-                                                null,
-                                                tint = CompletedGreen,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
+                                    Row {
+                                        Surface(
+                                            color = CompletedGreen.copy(alpha = 0.2f),
+                                            shape = RoundedCornerShape(4.dp)
+                                        ) {
                                             Text(
-                                                text = "Linked Videos (${currentScanResult.foundVideos.size})",
-                                                style = MaterialTheme.typography.labelMedium,
+                                                text = "${scan.foundVideos.size} linked",
+                                                style = MaterialTheme.typography.labelSmall,
                                                 color = CompletedGreen,
-                                                fontWeight = FontWeight.Medium
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                             )
                                         }
-                                        Icon(
-                                            if (showLinkedVideos) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                            null,
-                                            tint = CompletedGreen
-                                        )
-                                    }
-                                    
-                                    if (showLinkedVideos) {
-                                        Column(
-                                            modifier = Modifier.padding(
-                                                start = 10.dp, end = 10.dp, bottom = 10.dp
-                                            )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Surface(
+                                            color = if (scan.missingVideos.isEmpty()) 
+                                                CompletedGreen.copy(alpha = 0.2f) else Crimson.copy(alpha = 0.2f),
+                                            shape = RoundedCornerShape(4.dp)
                                         ) {
-                                            currentScanResult.foundVideos.forEach { name ->
-                                                Text(
-                                                    text = "• $name",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                            Text(
+                                                text = "${scan.missingVideos.size} missing",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (scan.missingVideos.isEmpty()) 
+                                                    CompletedGreen else Crimson,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                        
+                                Spacer(modifier = Modifier.height(8.dp))
+                        
+                                // Linked videos expandable
+                                if (scan.foundVideos.isNotEmpty()) {
+                                    Surface(
+                                        onClick = { showLinkedVideos = !showLinkedVideos },
+                                        color = CompletedGreen.copy(alpha = 0.1f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Column {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(10.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Icon(
+                                                        Icons.Default.CheckCircle,
+                                                        null,
+                                                        tint = CompletedGreen,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = "Linked Videos (${scan.foundVideos.size})",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = CompletedGreen,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                }
+                                                Icon(
+                                                    if (showLinkedVideos) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                                    null,
+                                                    tint = CompletedGreen
                                                 )
+                                            }
+                                    
+                                            if (showLinkedVideos) {
+                                                Column(
+                                                    modifier = Modifier.padding(
+                                                        start = 10.dp, end = 10.dp, bottom = 10.dp
+                                                    )
+                                                ) {
+                                                    scan.foundVideos.forEach { name ->
+                                                        Text(
+                                                            text = "• $name",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                        }
                         
-                        // Missing videos expandable
-                        if (currentScanResult.missingVideos.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Surface(
-                                onClick = { showMissingVideos = !showMissingVideos },
-                                color = Crimson.copy(alpha = 0.1f),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Column {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(10.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                                // Missing videos expandable
+                                if (scan.missingVideos.isNotEmpty()) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Surface(
+                                        onClick = { showMissingVideos = !showMissingVideos },
+                                        color = Crimson.copy(alpha = 0.1f),
+                                        shape = RoundedCornerShape(8.dp)
                                     ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Icon(
-                                                Icons.Default.Error,
-                                                null,
-                                                tint = Crimson,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text(
-                                                text = "Missing Videos (${currentScanResult.missingVideos.size})",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = Crimson,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        }
-                                        Icon(
-                                            if (showMissingVideos) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                            null,
-                                            tint = Crimson
-                                        )
-                                    }
-                                    
-                                    if (showMissingVideos) {
-                                        Column(
-                                            modifier = Modifier.padding(
-                                                start = 10.dp, end = 10.dp, bottom = 10.dp
-                                            )
-                                        ) {
-                                            Text(
-                                                text = "Expected filenames:",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Crimson.copy(alpha = 0.8f),
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                            Spacer(modifier = Modifier.height(4.dp))
-                                            currentScanResult.missingVideos.forEach { name ->
-                                                Text(
-                                                    text = "• $name.mp4",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                        Column {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(10.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Icon(
+                                                        Icons.Default.Error,
+                                                        null,
+                                                        tint = Crimson,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = "Missing Videos (${scan.missingVideos.size})",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = Crimson,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                }
+                                                Icon(
+                                                    if (showMissingVideos) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                                    null,
+                                                    tint = Crimson
                                                 )
+                                            }
+                                    
+                                            if (showMissingVideos) {
+                                                Column(
+                                                    modifier = Modifier.padding(
+                                                        start = 10.dp, end = 10.dp, bottom = 10.dp
+                                                    )
+                                                ) {
+                                                    Text(
+                                                        text = "Expected filenames:",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = Crimson.copy(alpha = 0.8f),
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                    Spacer(modifier = Modifier.height(4.dp))
+                                                    scan.missingVideos.forEach { name ->
+                                                        Text(
+                                                            text = "• $name.mp4",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1316,7 +1283,7 @@ fun SettingsScreen(
                     modifier = Modifier.verticalScroll(rememberScrollState())
                 ) {
                     if (!result.folderExists) {
-                        Text("The folder path doesn't exist or can't be accessed.")
+                        Text("This folder can't be read. Choose it again.")
                     } else {
                         Text(
                             "Found ${result.foundVideos.size} of ${result.foundVideos.size + result.missingVideos.size} videos",
@@ -1601,51 +1568,12 @@ data class VideoScanResult(
     val missingVideos: List<String>
 )
 
-// Scan video folder for expected workout videos
 /** Blocking - callers must be on Dispatchers.IO. */
-private fun scanVideoFolder(basePath: String, planType: PlanType?): VideoScanResult {
-    val folder = File(basePath)
-    if (!folder.exists() || !folder.isDirectory) {
-        return VideoScanResult(folderExists = false, emptyList(), emptyList())
-    }
-    
-    // Get unique workout names based on plan type
-    val workoutNames = getWorkoutNamesForPlan(planType)
-    
-    val extensions = listOf(".mp4", ".mkv", ".avi", ".m4v")
-    val subfolders = listOf("p90x", "P90X3", "p90x3", "P90X", "")
-    
-    val foundVideos = mutableListOf<String>()
-    val missingVideos = mutableListOf<String>()
-    
-    for (workoutName in workoutNames) {
-        var found = false
-        for (subfolder in subfolders) {
-            val searchFolder = if (subfolder.isEmpty()) folder else File(folder, subfolder)
-            if (!searchFolder.exists()) continue
-            
-            for (ext in extensions) {
-                val videoFile = File(searchFolder, "$workoutName$ext")
-                if (videoFile.exists() && videoFile.canRead()) {
-                    found = true
-                    break
-                }
-            }
-            if (found) break
-        }
-        
-        if (found) {
-            foundVideos.add(workoutName)
-        } else {
-            missingVideos.add(workoutName)
-        }
-    }
-    
-    return VideoScanResult(
-        folderExists = true,
-        foundVideos = foundVideos,
-        missingVideos = missingVideos
-    )
+private fun scanVideoFolder(context: Context, folder: Uri, planType: PlanType?): VideoScanResult {
+    val index = VideoLibrary.index(context, folder)
+        ?: return VideoScanResult(folderExists = false, emptyList(), emptyList())
+    val (found, missing) = getWorkoutNamesForPlan(planType).partition { index.find(it) != null }
+    return VideoScanResult(folderExists = true, foundVideos = found, missingVideos = missing)
 }
 
 /**

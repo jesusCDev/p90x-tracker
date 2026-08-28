@@ -70,6 +70,8 @@ class BackupManager(
     )
     
     data class BackupSettings(
+        // JSON name kept for older backups. Holds the folder-picker tree URI now; a persisted
+        // grant doesn't survive reinstall, so on restore the user may need to pick it again.
         val videoFolderPath: String,
         val isDarkMode: Boolean?
     )
@@ -352,7 +354,7 @@ class BackupManager(
             emptyList()
         }
         
-        val videoFolderPath = settingsManager.videoFolderPath.first()
+        val videoFolderPath = settingsManager.videoFolderUri.first()?.toString() ?: ""
         val isDarkMode = settingsManager.isDarkMode.first()
         
         return BackupData(
@@ -385,7 +387,17 @@ class BackupManager(
         }
 
         // Restore settings
-        settingsManager.setVideoFolderPath(backupData.settings.videoFolderPath)
+        // A tree URI only works with a persisted grant, which never survives a reinstall or a
+        // different device. Restoring one blindly would clobber a working folder selection, so
+        // only apply it when this device still holds the grant; otherwise leave the current
+        // selection alone.
+        backupData.settings.videoFolderPath
+            .takeIf { it.startsWith("content://") }
+            ?.let(Uri::parse)
+            ?.takeIf { uri ->
+                context.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+            }
+            ?.let { settingsManager.setVideoFolderUri(it) }
         settingsManager.setDarkMode(backupData.settings.isDarkMode)
     }
 }
