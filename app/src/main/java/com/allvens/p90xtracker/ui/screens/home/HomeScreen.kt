@@ -4,6 +4,7 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -21,6 +22,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -453,9 +456,26 @@ private fun MonthCalendarView(
     onDateClick: (LocalDate) -> Unit
 ) {
     var currentMonth by remember { mutableStateOf(YearMonth.now()) }
-    
+    // Swipe left/right to change month. Vertical drags still scroll the page: the horizontal
+    // detector only claims the gesture once movement passes touch slop on the x axis.
+    val swipeThreshold = with(LocalDensity.current) { 56.dp.toPx() }
+
     Column(
-        modifier = Modifier.padding(horizontal = 8.dp)
+        modifier = Modifier
+            .padding(horizontal = 8.dp)
+            .pointerInput(Unit) {
+                var dragged = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { dragged = 0f },
+                    onDragCancel = { dragged = 0f },
+                    onDragEnd = {
+                        when {
+                            dragged <= -swipeThreshold -> currentMonth = currentMonth.plusMonths(1)
+                            dragged >= swipeThreshold -> currentMonth = currentMonth.minusMonths(1)
+                        }
+                    }
+                ) { _, dragAmount -> dragged += dragAmount }
+            }
     ) {
         // Month navigation header
         Row(
